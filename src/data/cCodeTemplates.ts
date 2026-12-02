@@ -811,6 +811,31 @@ int detect_conflicts(const ProtonFlag *flags, int num_flags, FlagConflict *out_c
         }
     }
 
+    // Rule 10: VKD3D options active while PROTON_NO_D3D12 is enabled
+    if (is_flag_active(flags, num_flags, "PROTON_NO_D3D12") &&
+        (is_flag_active(flags, num_flags, "PROTON_VKD3D_HEAP") || is_flag_active(flags, num_flags, "VKD3D_CONFIG"))) {
+        if (count < max_conflicts) {
+            FlagConflict *c = &out_conflicts[count++];
+            snprintf(c->id, sizeof(c->id), "vkd3d_vs_no_d3d12");
+            snprintf(c->title, sizeof(c->title), "D3D12 Disabled while VKD3D Options Active");
+            snprintf(c->message, sizeof(c->message), "PROTON_NO_D3D12=1 disables Direct3D 12, making VKD3D_CONFIG / PROTON_VKD3D_HEAP inactive.");
+            snprintf(c->recommendation, sizeof(c->recommendation), "Disable PROTON_NO_D3D12 to use VKD3D-Proton.");
+            c->severity = SEVERITY_WARNING;
+        }
+    }
+
+    // Rule 11: PROTON_MEDIA_USE_GST vs PROTON_MEDIACONV_NO_VIDEO
+    if (is_flag_active(flags, num_flags, "PROTON_MEDIA_USE_GST") && is_flag_active(flags, num_flags, "PROTON_MEDIACONV_NO_VIDEO")) {
+        if (count < max_conflicts) {
+            FlagConflict *c = &out_conflicts[count++];
+            snprintf(c->id, sizeof(c->id), "media_gst_vs_no_video");
+            snprintf(c->title, sizeof(c->title), "Conflicting Media Pipeline Flags");
+            snprintf(c->message, sizeof(c->message), "PROTON_MEDIA_USE_GST=1 enables winegstreamer video decoding while PROTON_MEDIACONV_NO_VIDEO=1 disables video.");
+            snprintf(c->recommendation, sizeof(c->recommendation), "Disable PROTON_MEDIACONV_NO_VIDEO when testing winegstreamer playback.");
+            c->severity = SEVERITY_WARNING;
+        }
+    }
+
     return count;
 }
 
@@ -854,6 +879,10 @@ void auto_resolve_conflicts(ProtonFlag *flags, int num_flags, const FlagConflict
             }
         } else if (strcmp(conflicts[i].id, "stl_gamescope_duplicate") == 0) {
             disable_flag_by_fragment(flags, num_flags, "gamescope -w");
+        } else if (strcmp(conflicts[i].id, "vkd3d_vs_no_d3d12") == 0) {
+            disable_flag_by_fragment(flags, num_flags, "PROTON_NO_D3D12");
+        } else if (strcmp(conflicts[i].id, "media_gst_vs_no_video") == 0) {
+            disable_flag_by_fragment(flags, num_flags, "PROTON_MEDIACONV_NO_VIDEO");
         }
     }
 }

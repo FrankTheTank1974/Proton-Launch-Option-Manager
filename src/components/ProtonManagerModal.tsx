@@ -220,6 +220,28 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
     }
   };
 
+  const isSupportedArchiveAsset = (asset?: ReleaseAsset | null): asset is ReleaseAsset => {
+    if (!asset || !asset.downloadUrl) return false;
+    const name = (asset.name || '').toLowerCase().trim();
+    const urlPath = asset.downloadUrl.split('?')[0].split('#')[0].toLowerCase().trim();
+    if (!urlPath) return false;
+    if (
+      name.endsWith('.torrent') ||
+      urlPath.endsWith('.torrent') ||
+      name.endsWith('.magnet') ||
+      urlPath.endsWith('.magnet') ||
+      name.includes('.pkg.tar.') ||
+      urlPath.includes('.pkg.tar.')
+    ) {
+      return false;
+    }
+    const supportedExtensions = [
+      '.tar.zst', '.tar.xz', '.tar.gz', '.tar.bz2',
+      '.tzst', '.txz', '.tgz', '.tbz2', '.tar',
+    ];
+    return supportedExtensions.some((ext) => name.endsWith(ext) && urlPath.endsWith(ext));
+  };
+
   // Fetch available releases from GitHub API
   const fetchReleases = async (provider = 'all') => {
     setLoadingReleases(true);
@@ -227,9 +249,24 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
       const res = await fetch(`/api/proton-runners/releases?provider=${provider}`);
       const data = await res.json();
       if (data.success) {
-        const downloadable = (data.releases || []).filter(
-          (rel: ProtonRelease) => rel.asset && rel.asset.downloadUrl && rel.allAssets && rel.allAssets.length > 0
-        );
+        const downloadable = (data.releases || [])
+          .map((rel: ProtonRelease) => {
+            const validAllAssets = (rel.allAssets || []).filter(isSupportedArchiveAsset);
+            const primaryAsset = isSupportedArchiveAsset(rel.asset)
+              ? rel.asset
+              : (validAllAssets[0] || null);
+            return {
+              ...rel,
+              asset: primaryAsset,
+              allAssets: validAllAssets,
+            };
+          })
+          .filter(
+            (rel: ProtonRelease) =>
+              rel.asset !== null &&
+              Boolean(rel.asset.downloadUrl) &&
+              Boolean(rel.allAssets && rel.allAssets.length > 0)
+          );
         setReleases(downloadable);
         if (data.hostSystem) {
           setHostSystem(data.hostSystem);
@@ -398,7 +435,15 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
       case 'em':
         return <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🐺 Proton-EM</span>;
       case 'dw':
-        return <span className="bg-purple-500/10 text-purple-400 border border-purple-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🛠️ Proton-DW</span>;
+        return <span className="bg-purple-500/10 text-purple-400 border border-purple-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🛠️ DWProton</span>;
+      case 'winege':
+        return <span className="bg-violet-500/10 text-violet-400 border border-violet-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🍷 Wine-GE</span>;
+      case 'sarek':
+        return <span className="bg-stone-500/10 text-stone-300 border border-stone-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🧱 Proton-Sarek</span>;
+      case 'northstar':
+        return <span className="bg-sky-500/10 text-sky-400 border border-sky-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🤖 NorthstarProton</span>;
+      case 'tkg':
+        return <span className="bg-teal-500/10 text-teal-400 border border-teal-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">⚙️ Proton-TKG</span>;
       case 'wineland':
         return <span className="bg-rose-500/10 text-rose-400 border border-rose-500/30 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">🍷 Proton-Wineland</span>;
       case 'kron4ek':
@@ -511,7 +556,7 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Download, update & manage GE-Proton, CachyOS, Proton-RTSP, EM-Proton & DW-Proton in Steam's <code className="text-amber-300 font-mono">compatibilitytools.d</code>
+                Download, update & manage GE-Proton, CachyOS, DWProton, Proton-EM, Proton-Sarek, Northstar, TKG & more in Steam's <code className="text-amber-300 font-mono">compatibilitytools.d</code>
               </p>
             </div>
           </div>
@@ -661,7 +706,11 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                   { id: 'boxtron', label: '📦 Boxtron' },
                   { id: 'roberta', label: '📜 Roberta' },
                   { id: 'em', label: '🐺 Proton-EM' },
-                  { id: 'dw', label: '🛠️ Proton-DW' },
+                  { id: 'dw', label: '🛠️ DWProton' },
+                  { id: 'winege', label: '🍷 Wine-GE' },
+                  { id: 'sarek', label: '🧱 Proton-Sarek' },
+                  { id: 'northstar', label: '🤖 NorthstarProton' },
+                  { id: 'tkg', label: '⚙️ Proton-TKG' },
                   { id: 'wineland', label: '🍷 Proton-Wineland' },
                   { id: 'kron4ek', label: '🍷 Kron4ek Proton' },
                   { id: 'kron4ek_archive', label: '🏛️ Kron4ek Archive' },
@@ -696,10 +745,19 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
               ) : (
                 <div className="space-y-3">
                   {releases.map((rel) => {
+                    const validAssets = (rel.allAssets || []).filter(isSupportedArchiveAsset);
+                    const overrideAsset = selectedAssetOverrides[rel.id];
+                    const activeAsset = isSupportedArchiveAsset(overrideAsset)
+                      ? overrideAsset
+                      : isSupportedArchiveAsset(rel.asset)
+                      ? rel.asset
+                      : validAssets[0] || null;
+                    if (!activeAsset || validAssets.length === 0) {
+                      return null;
+                    }
                     const isInstalled = isRunnerInstalled(rel.tagName);
                     const isInstallingThis = installingId === rel.id;
                     const isExpanded = expandedReleaseId === rel.id;
-                    const activeAsset = selectedAssetOverrides[rel.id] || rel.asset;
 
                     return (
                       <div
@@ -784,14 +842,14 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                         </div>
 
                         {/* Multiple Build Variants Selector */}
-                        {rel.allAssets && rel.allAssets.length > 1 && (() => {
-                          const hasDuplicateTags = new Set(rel.allAssets.map((a: any) => a.archTag)).size < rel.allAssets.length;
+                        {validAssets.length > 1 && (() => {
+                          const hasDuplicateTags = new Set(validAssets.map((a) => a.archTag)).size < validAssets.length;
                           return (
                             <div className="pt-2 border-t border-slate-900/80 flex items-center gap-2 flex-wrap text-xs">
                               <span className="text-slate-400 text-[11px] font-semibold flex items-center gap-1">
                                 <Cpu className="w-3.5 h-3.5 text-cyan-400" /> Build Variants:
                               </span>
-                              {rel.allAssets.map((a) => {
+                              {validAssets.map((a) => {
                                 const isSelected = activeAsset?.downloadUrl === a.downloadUrl;
                                 return (
                                   <button

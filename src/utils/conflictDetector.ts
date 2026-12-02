@@ -41,6 +41,8 @@ export function detectFlagConflicts(
     'cachyos_vkreflex',
     'vklayer_dlss5',
     'enable_vkbasalt',
+    'proton_vkd3d_heap',
+    'proton_enable_ngx_updater',
   ].filter(isEnabled);
 
   if (isEnabled('proton_use_wine') && vulkanFeatures.length > 0) {
@@ -107,7 +109,7 @@ export function detectFlagConflicts(
   }
 
   // 5. Disable NVNGX vs DLSS Upgrades / DLSS Overlay / NVAPI
-  const dlssFeatures = ['cachyos_dlss_upgrade', 'cachyos_dlss_overlay'].filter(isEnabled);
+  const dlssFeatures = ['cachyos_dlss_upgrade', 'cachyos_dlss_overlay', 'proton_enable_ngx_updater'].filter(isEnabled);
   if (isEnabled('valve_proton_disable_nvngx') && (dlssFeatures.length > 0 || isEnabled('enable_nvapi'))) {
     conflicts.push({
       id: 'disable_nvngx_vs_dlss',
@@ -261,6 +263,37 @@ export function detectFlagConflicts(
       recommendation: 'Use either STL_GAMESCOPE=1 (managed by STL) or the standalone gamescope wrapper.',
       autoResolveFix: {
         disableFlagIds: ['gamescope_wrapper'],
+      },
+    });
+  }
+
+  // 15. VKD3D-Proton Descriptor Heap / Config active while D3D12 is disabled
+  const vkd3dOptions = ['proton_vkd3d_heap', 'lsvk_vkd3d'].filter(isEnabled);
+  if (isEnabled('proton_no_d3d12') && vkd3dOptions.length > 0) {
+    conflicts.push({
+      id: 'vkd3d_vs_no_d3d12',
+      flagIds: ['proton_no_d3d12', ...vkd3dOptions],
+      severity: 'warning',
+      title: 'Direct3D 12 Disabled while VKD3D-Proton Options Active',
+      message: 'PROTON_NO_D3D12=1 disables Direct3D 12 (VKD3D-Proton), so VKD3D_CONFIG / PROTON_VKD3D_HEAP optimizations will not be used.',
+      recommendation: 'Disable PROTON_NO_D3D12 to run Direct3D 12 via VKD3D-Proton, or disable the VKD3D flags for DX11 fallback.',
+      autoResolveFix: {
+        disableFlagIds: ['proton_no_d3d12'],
+      },
+    });
+  }
+
+  // 16. PROTON_MEDIA_USE_GST vs PROTON_MEDIACONV_NO_VIDEO
+  if (isEnabled('proton_media_use_gst') && isEnabled('proton_mediaconv_no_video')) {
+    conflicts.push({
+      id: 'media_gst_vs_no_video',
+      flagIds: ['proton_media_use_gst', 'proton_mediaconv_no_video'],
+      severity: 'warning',
+      title: 'Conflicting Proton Media Pipeline Flags',
+      message: 'PROTON_MEDIA_USE_GST=1 forces GStreamer video decoding, whereas PROTON_MEDIACONV_NO_VIDEO=1 suppresses video transcoding.',
+      recommendation: 'Use PROTON_MEDIA_USE_GST=1 to fix broken video playback via winegstreamer, or PROTON_MEDIACONV_NO_VIDEO=1 to skip video decoding.',
+      autoResolveFix: {
+        disableFlagIds: ['proton_mediaconv_no_video'],
       },
     });
   }

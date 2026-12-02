@@ -92,6 +92,8 @@ const KNOWN_WRAPPERS = new Set([
   'renderdoccmd',
   'game-performance',
   'dlssnr-helper',
+  'steamtinkerlaunch',
+  'umu-run',
 ]);
 
 /**

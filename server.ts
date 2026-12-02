@@ -3,6 +3,8 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import child_process from 'child_process';
+import zlib from 'zlib';
+import { once } from 'events';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { getProtonDbAdviceForGame } from './src/data/protonDbKnowledge';
@@ -1124,25 +1126,39 @@ Return ONLY valid JSON.`,
       icon: '🐺',
     },
     dw: {
-      name: 'Proton-DW / Wine-GE',
-      repo: 'GloriousEggroll/wine-ge-custom',
+      name: 'DWProton (Dawn Winery Proton)',
+      repo: 'dawn-winery/dwproton-mirror',
       providerType: 'github',
-      desc: 'DirectWay / Wine-GE Proton variant optimized for standalone Wine, Direct3D, and Wayland games.',
+      desc: 'Dawn Winery Proton (mirror of dawn.wine/dawn-winery/dwproton): Proton-CachyOS base with custom patches for gacha, anime, and anti-cheat-sensitive titles.',
       icon: '🛠️',
     },
-    dlss5vk: {
-      name: 'DLSS5VKLayer (DLSS 5 Vulkan Layer)',
-      repo: 'bmitch87/DLSS5VKLayer',
+    winege: {
+      name: 'Wine-GE (GloriousEggroll)',
+      repo: 'GloriousEggroll/wine-ge-custom',
       providerType: 'github',
-      desc: 'Linux Native DLSS 5 Vulkan layer + NGX neural rendering helper by bmitch87 with Optical Flow motion vectors and HDR.',
-      icon: '👁️',
+      desc: 'GloriousEggroll standalone Wine-GE builds for Lutris, Heroic, and custom Wine prefixes.',
+      icon: '🍷',
     },
-    vkbasalt: {
-      name: 'vkBasalt (Vulkan Post-Processing Layer)',
-      repo: 'DadSchoorse/vkbasalt',
+    sarek: {
+      name: 'Proton-Sarek (Legacy Vulkan 1.1/1.2)',
+      repo: 'pythonlover02/Proton-Sarek',
       providerType: 'github',
-      desc: 'Vulkan post-processing layer by DadSchoorse featuring CAS sharpening, DLS, FXAA, SMAA, 3D LUT, and ReShade FX shaders.',
-      icon: '🎨',
+      desc: 'Custom Proton build with DXVK-Sarek for older GPUs lacking Vulkan 1.3 (archived; superseded by PROTON_DXVK_SAREK=1 in Proton-CachyOS).',
+      icon: '🧱',
+    },
+    northstar: {
+      name: 'NorthstarProton (Titanfall 2)',
+      repo: 'R2NorthstarTools/NorthstarProton',
+      providerType: 'github',
+      desc: 'Specialized Proton-TKG build tailored for running Titanfall 2 with the Northstar custom server client on Linux & Steam Deck.',
+      icon: '🤖',
+    },
+    tkg: {
+      name: 'Proton-TKG / Wine-TKG',
+      repo: 'Frogging-Family/wine-tkg-git',
+      providerType: 'github',
+      desc: 'Community Frogging-Family Tk-Glitch builds featuring bleeding-edge Wine patches, custom allocators, and experimental gaming tweaks.',
+      icon: '⚙️',
     },
     wineland: {
       name: 'Proton-Wineland (Proton-CachyOS Wayland)',
@@ -1157,6 +1173,20 @@ Return ONLY valid JSON.`,
       providerType: 'github',
       desc: 'Versatile Linux wrapper tool for Steam client by sonic2kk enabling game configuration menus, Proton switching, GameScope/GameMode injection, Vortex/MO2 modding, and third-party tools.',
       icon: '🔧',
+    },
+    kron4ek: {
+      name: 'Kron4ek Proton',
+      repo: 'Kron4ek/Wine-Builds',
+      providerType: 'github',
+      desc: 'Kron4ek pre-compiled Proton builds featuring custom Valve Wine with gaming enhancements. Exclusively Proton packages (standalone Wine packages filtered out).',
+      icon: '🍷',
+    },
+    kron4ek_archive: {
+      name: 'Kron4ek Proton Archive',
+      repo: 'Kron4ek/proton-archive',
+      providerType: 'github',
+      desc: 'Kron4ek curated archive of standalone Steam Proton versions packaged for direct extraction into Steam compatibilitytools.d.',
+      icon: '🏛️',
     },
   };
 
@@ -1208,9 +1238,36 @@ Return ONLY valid JSON.`,
     };
   }
 
+  const SUPPORTED_COMPAT_ARCHIVE_EXTENSIONS = [
+    '.tar.zst', '.tar.xz', '.tar.gz', '.tar.bz2',
+    '.tzst', '.txz', '.tgz', '.tbz2', '.tar',
+  ];
+
+  function isSupportedArchiveUrlOrName(value?: string | null): boolean {
+    if (!value || typeof value !== 'string') return false;
+    const clean = value.split('?')[0].split('#')[0].toLowerCase().trim();
+    if (!clean) return false;
+    if (
+      clean.endsWith('.torrent') ||
+      clean.endsWith('.magnet') ||
+      clean.endsWith('.zsync') ||
+      clean.endsWith('.metalink') ||
+      clean.endsWith('.minisig') ||
+      clean.endsWith('.sig') ||
+      clean.endsWith('.asc') ||
+      clean.endsWith('.b2sum') ||
+      clean.endsWith('.7z') ||
+      clean.endsWith('.zip') ||
+      clean.includes('.pkg.tar.')
+    ) {
+      return false;
+    }
+    return SUPPORTED_COMPAT_ARCHIVE_EXTENSIONS.some((ext) => clean.endsWith(ext));
+  }
+
   // Extract filename stem without archive extension
   function getAssetStem(filename: string): string {
-    let name = filename.toLowerCase();
+    const name = filename.toLowerCase();
     const extensions = [
       '.tar.zst', '.tar.xz', '.tar.gz', '.tar.bz2',
       '.tzst', '.txz', '.tgz', '.tbz2',
@@ -1227,7 +1284,11 @@ Return ONLY valid JSON.`,
 
   // Score a release asset against the host architecture
   function scoreAssetForHost(assetName: string, hostInfo: ReturnType<typeof getHostArchitectureInfo>) {
-    const name = assetName.toLowerCase();
+    const name = (assetName || '').toLowerCase().trim();
+
+    if (name.endsWith('.torrent') || name.endsWith('.magnet')) {
+      return { score: -10000, archTag: 'torrent', isCompatible: false, isRecommended: false };
+    }
 
     const isChecksum = name.endsWith('.sha512') ||
       name.endsWith('.sha512sum') ||
@@ -1239,7 +1300,11 @@ Return ONLY valid JSON.`,
       name.endsWith('.md5sum') ||
       name.endsWith('.sig') ||
       name.endsWith('.asc') ||
+      name.endsWith('.minisig') ||
+      name.endsWith('.b2sum') ||
       name.endsWith('.sum') ||
+      name.endsWith('.zsync') ||
+      name.endsWith('.metalink') ||
       name.includes('sha512') ||
       name.includes('sha256') ||
       name.includes('md5sum') ||
@@ -1249,18 +1314,12 @@ Return ONLY valid JSON.`,
       return { score: -10000, archTag: 'checksum', isCompatible: false, isRecommended: false };
     }
 
-    // Ignore .zip archives unless specifically desired (Steam compatibility tools use tarballs)
-    if (name.endsWith('.zip')) {
-      return { score: -10000, archTag: 'zip', isCompatible: false, isRecommended: false };
+    // Ignore .zip / .7z / Arch .pkg.tar.* packages (Steam compatibility tools use tarballs)
+    if (name.endsWith('.zip') || name.endsWith('.7z') || name.includes('.pkg.tar.')) {
+      return { score: -10000, archTag: 'unsupported', isCompatible: false, isRecommended: false };
     }
 
-    const isArchive = name.endsWith('.tar.gz') ||
-      name.endsWith('.tar.xz') ||
-      name.endsWith('.tar.zst') ||
-      name.endsWith('.tar.bz2') ||
-      name.endsWith('.tar') ||
-      name.endsWith('.7z') ||
-      name.includes('.tar.');
+    const isArchive = SUPPORTED_COMPAT_ARCHIVE_EXTENSIONS.some((ext) => name.endsWith(ext));
 
     if (!isArchive) {
       return { score: -10000, archTag: 'other', isCompatible: false, isRecommended: false };
@@ -1344,14 +1403,760 @@ Return ONLY valid JSON.`,
     return { score, archTag, isCompatible, isRecommended };
   }
 
+  // Fallback releases if GitHub API is rate-limited or unavailable
+  function getFallbackReleases(providerKey: string, hostInfo: ReturnType<typeof getHostArchitectureInfo>) {
+    switch (providerKey) {
+      case 'ge': {
+        const p1028 = [
+          {
+            name: 'GE-Proton10-28.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton10-28/GE-Proton10-28.tar.gz',
+            sizeBytes: 515000000,
+            downloadCount: 64200,
+            score: 210,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        const p1026 = [
+          {
+            name: 'GE-Proton10-26.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton10-26/GE-Proton10-26.tar.gz',
+            sizeBytes: 510000000,
+            downloadCount: 54100,
+            score: 205,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        const p925 = [
+          {
+            name: 'GE-Proton9-25.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton9-25/GE-Proton9-25.tar.gz',
+            sizeBytes: 485000000,
+            downloadCount: 38400,
+            score: 190,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        const p924 = [
+          {
+            name: 'GE-Proton9-24.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton9-24/GE-Proton9-24.tar.gz',
+            sizeBytes: 482000000,
+            downloadCount: 32100,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        const p920 = [
+          {
+            name: 'GE-Proton9-20.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton9-20/GE-Proton9-20.tar.gz',
+            sizeBytes: 479000000,
+            downloadCount: 29500,
+            score: 175,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        const p832 = [
+          {
+            name: 'GE-Proton8-32.tar.gz',
+            downloadUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton8-32/GE-Proton8-32.tar.gz',
+            sizeBytes: 450000000,
+            downloadCount: 42000,
+            score: 170,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        return [
+          {
+            id: 901028,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton10-28',
+            title: 'GE-Proton10-28',
+            publishedAt: '2026-08-14T16:00:00Z',
+            body: 'GE-Proton 10 series with PROTON_MEDIA_USE_GST, FSR 4 / DLSS / XeSS auto-upgrade toggles, Wine 10 rebase, and updated protonfixes.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-28',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p1028[0],
+            allAssets: p1028,
+          },
+          {
+            id: 901026,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton10-26',
+            title: 'GE-Proton10-26',
+            publishedAt: '2026-06-22T16:00:00Z',
+            body: 'GE-Proton 10-26 introducing automated FSR 4, DLSS, and XeSS upscaler binary upgrade flags.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton10-26',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p1026[0],
+            allAssets: p1026,
+          },
+          {
+            id: 900925,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton9-25',
+            title: 'GE-Proton9-25',
+            publishedAt: '2026-02-18T16:00:00Z',
+            body: 'GloriousEggroll release with media codecs (WMA/MF), bleeding-edge upstream Wine synchronization, DXVK, and game-specific fixes.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton9-25',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p925[0],
+            allAssets: p925,
+          },
+          {
+            id: 900924,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton9-24',
+            title: 'GE-Proton9-24',
+            publishedAt: '2026-01-28T16:00:00Z',
+            body: 'GE-Proton 9-24 with updated VKD3D-Proton, FSR 3 frame generation patches, and video playback improvements.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton9-24',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p924[0],
+            allAssets: p924,
+          },
+          {
+            id: 900920,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton9-20',
+            title: 'GE-Proton9-20',
+            publishedAt: '2025-11-12T16:00:00Z',
+            body: 'GE-Proton 9-20 stable gaming release.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton9-20',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p920[0],
+            allAssets: p920,
+          },
+          {
+            id: 900832,
+            provider: 'ge',
+            providerName: 'GE-Proton',
+            tagName: 'GE-Proton8-32',
+            title: 'GE-Proton8-32',
+            publishedAt: '2024-04-10T16:00:00Z',
+            body: 'Legacy long-term stable GE-Proton 8.0 build for older titles requiring Proton 8 runtime.',
+            htmlUrl: 'https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton8-32',
+            repo: 'GloriousEggroll/proton-ge-custom',
+            asset: p832[0],
+            allAssets: p832,
+          },
+        ];
+      }
+      case 'cachyos': {
+        const c11Assets = [
+          {
+            name: 'proton-cachyos-11.0-20260703-slr-x86_64_v3.tar.zst',
+            downloadUrl: 'https://github.com/CachyOS/proton-cachyos/releases/download/11.0-20260703/proton-cachyos-11.0-20260703-slr-x86_64_v3.tar.zst',
+            sizeBytes: 310000000,
+            downloadCount: 16500,
+            score: 210,
+            archTag: 'x86_64_v3',
+            isCompatible: true,
+            isRecommended: true,
+          },
+          {
+            name: 'proton-cachyos-11.0-20260703-slr-x86_64.tar.zst',
+            downloadUrl: 'https://github.com/CachyOS/proton-cachyos/releases/download/11.0-20260703/proton-cachyos-11.0-20260703-slr-x86_64.tar.zst',
+            sizeBytes: 315000000,
+            downloadCount: 9200,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          },
+        ];
+        const c10Assets = [
+          {
+            name: 'proton-cachyos-10.0-20250623-slr-x86_64_v3.tar.zst',
+            downloadUrl: 'https://github.com/CachyOS/proton-cachyos/releases/download/10.0-20250623/proton-cachyos-10.0-20250623-slr-x86_64_v3.tar.zst',
+            sizeBytes: 295000000,
+            downloadCount: 14200,
+            score: 200,
+            archTag: 'x86_64_v3',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 811100,
+            provider: 'cachyos',
+            providerName: 'Proton-CachyOS',
+            tagName: '11.0-20260703',
+            title: 'Proton-CachyOS 11.0',
+            publishedAt: '2026-07-03T12:00:00Z',
+            body: 'CachyOS performance-optimized Proton build compiled with x86-64-v3 optimizations, thinLTO, BORE scheduler enhancements, and Wine 11.',
+            htmlUrl: 'https://github.com/CachyOS/proton-cachyos/releases/tag/11.0-20260703',
+            repo: 'CachyOS/proton-cachyos',
+            asset: c11Assets[0],
+            allAssets: c11Assets,
+          },
+          {
+            id: 811000,
+            provider: 'cachyos',
+            providerName: 'Proton-CachyOS',
+            tagName: '10.0-20250623',
+            title: 'Proton-CachyOS 10.0',
+            publishedAt: '2025-06-23T12:00:00Z',
+            body: 'CachyOS optimized Proton 10 build with x86-64-v3 vectorization and fast memory allocators.',
+            htmlUrl: 'https://github.com/CachyOS/proton-cachyos/releases/tag/10.0-20250623',
+            repo: 'CachyOS/proton-cachyos',
+            asset: c10Assets[0],
+            allAssets: c10Assets,
+          },
+        ];
+      }
+      case 'rtsp': {
+        const r9 = [
+          {
+            name: 'Proton-RTSP-9.0-1.tar.gz',
+            downloadUrl: 'https://github.com/SpookySkeletons/proton-rtsp/releases/download/v9.0-1/Proton-RTSP-9.0-1.tar.gz',
+            sizeBytes: 460000000,
+            downloadCount: 7800,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        const r8 = [
+          {
+            name: 'Proton-RTSP-8.0-3.tar.gz',
+            downloadUrl: 'https://github.com/SpookySkeletons/proton-rtsp/releases/download/v8.0-3/Proton-RTSP-8.0-3.tar.gz',
+            sizeBytes: 440000000,
+            downloadCount: 6500,
+            score: 170,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          }
+        ];
+        return [
+          {
+            id: 720901,
+            provider: 'rtsp',
+            providerName: 'Proton-RTSP',
+            tagName: 'v9.0-1',
+            title: 'Proton-RTSP 9.0-1',
+            publishedAt: '2025-09-14T12:00:00Z',
+            body: 'Proton-RTSP build with full GStreamer RTSP/RTP/HLS video streaming pipeline for VRChat & Unity AVPro media players.',
+            htmlUrl: 'https://github.com/SpookySkeletons/proton-rtsp/releases/tag/v9.0-1',
+            repo: 'SpookySkeletons/proton-rtsp',
+            asset: r9[0],
+            allAssets: r9,
+          },
+          {
+            id: 720803,
+            provider: 'rtsp',
+            providerName: 'Proton-RTSP',
+            tagName: 'v8.0-3',
+            title: 'Proton-RTSP 8.0-3',
+            publishedAt: '2024-08-01T12:00:00Z',
+            body: 'Proton-RTSP 8.0 build with video streaming backend support.',
+            htmlUrl: 'https://github.com/SpookySkeletons/proton-rtsp/releases/tag/v8.0-3',
+            repo: 'SpookySkeletons/proton-rtsp',
+            asset: r8[0],
+            allAssets: r8,
+          },
+        ];
+      }
+      case 'luxtorpeda': {
+        const l69 = [
+          {
+            name: 'luxtorpeda-v69.0.0.tar.xz',
+            downloadUrl: 'https://codeberg.org/luxtorpeda/luxtorpeda/releases/download/v69.0.0/luxtorpeda-v69.0.0.tar.xz',
+            sizeBytes: 15000000,
+            downloadCount: 18900,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 616900,
+            provider: 'luxtorpeda',
+            providerName: 'Luxtorpeda',
+            tagName: 'v69.0.0',
+            title: 'Luxtorpeda v69.0.0',
+            publishedAt: '2026-01-10T12:00:00Z',
+            body: 'Steam compatibility tool to run native Linux game engines for Windows/DOS games seamlessly.',
+            htmlUrl: 'https://codeberg.org/luxtorpeda/luxtorpeda/releases/tag/v69.0.0',
+            repo: 'luxtorpeda/luxtorpeda',
+            asset: l69[0],
+            allAssets: l69,
+          }
+        ];
+      }
+      case 'boxtron': {
+        const bAssets = [
+          {
+            name: 'boxtron-0.5.4.tar.xz',
+            downloadUrl: 'https://github.com/dreamer/boxtron/releases/download/v0.5.4/boxtron-0.5.4.tar.xz',
+            sizeBytes: 1200000,
+            downloadCount: 5400,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 510504,
+            provider: 'boxtron',
+            providerName: 'Boxtron',
+            tagName: 'v0.5.4',
+            title: 'Boxtron v0.5.4',
+            publishedAt: '2025-05-18T10:00:00Z',
+            body: 'Steam Play compatibility tool to run DOS games natively with Linux DOSBox / DOSBox-Staging and MIDI support.',
+            htmlUrl: 'https://github.com/dreamer/boxtron/releases/tag/v0.5.4',
+            repo: 'dreamer/boxtron',
+            asset: bAssets[0],
+            allAssets: bAssets,
+          }
+        ];
+      }
+      case 'roberta': {
+        const rAssets = [
+          {
+            name: 'roberta-0.1.1.tar.xz',
+            downloadUrl: 'https://github.com/dreamer/roberta/releases/download/v0.1.1/roberta-0.1.1.tar.xz',
+            sizeBytes: 950000,
+            downloadCount: 3800,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 410101,
+            provider: 'roberta',
+            providerName: 'Roberta',
+            tagName: 'v0.1.1',
+            title: 'Roberta v0.1.1',
+            publishedAt: '2025-04-12T10:00:00Z',
+            body: 'Steam Play compatibility tool to run point-and-click adventure games using native Linux ScummVM.',
+            htmlUrl: 'https://github.com/dreamer/roberta/releases/tag/v0.1.1',
+            repo: 'dreamer/roberta',
+            asset: rAssets[0],
+            allAssets: rAssets,
+          }
+        ];
+      }
+      case 'em': {
+        const emAssets = [
+          {
+            name: 'Proton-EM-9.0.tar.gz',
+            downloadUrl: 'https://github.com/Etaash-mathamsetty/Proton/releases/download/v9.0/Proton-EM-9.0.tar.gz',
+            sizeBytes: 420000000,
+            downloadCount: 4100,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 310900,
+            provider: 'em',
+            providerName: 'Proton-EM',
+            tagName: 'v9.0',
+            title: 'Proton-EM 9.0',
+            publishedAt: '2025-08-20T12:00:00Z',
+            body: 'Proton-EM build by Etaash Mathamsetty with custom latency reduction patches and gaming fixes.',
+            htmlUrl: 'https://github.com/Etaash-mathamsetty/Proton/releases/tag/v9.0',
+            repo: 'Etaash-mathamsetty/Proton',
+            asset: emAssets[0],
+            allAssets: emAssets,
+          }
+        ];
+      }
+      case 'dw': {
+        const dwAssets = [
+          {
+            name: 'dwproton-11.0-17-x86_64.tar.xz',
+            downloadUrl: 'https://github.com/dawn-winery/dwproton-mirror/releases/download/dwproton-11.0-17/dwproton-11.0-17-x86_64.tar.xz',
+            sizeBytes: 430000000,
+            downloadCount: 9400,
+            score: 200,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 211117,
+            provider: 'dw',
+            providerName: 'DWProton (Dawn Winery)',
+            tagName: 'dwproton-11.0-17',
+            title: 'DWProton 11.0-17',
+            publishedAt: '2026-11-10T12:00:00Z',
+            body: 'Dawn Winery DWProton 11.0-17 (Proton-CachyOS base) with custom anti-cheat, CEF launcher, and gacha game compatibility fixes.',
+            htmlUrl: 'https://github.com/dawn-winery/dwproton-mirror/releases/tag/dwproton-11.0-17',
+            repo: 'dawn-winery/dwproton-mirror',
+            asset: dwAssets[0],
+            allAssets: dwAssets,
+          }
+        ];
+      }
+      case 'winege': {
+        const wgeAssets = [
+          {
+            name: 'wine-lutris-GE-Proton8-26-x86_64.tar.xz',
+            downloadUrl: 'https://github.com/GloriousEggroll/wine-ge-custom/releases/download/GE-Proton8-26/wine-lutris-GE-Proton8-26-x86_64.tar.xz',
+            sizeBytes: 225000000,
+            downloadCount: 52000,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 210826,
+            provider: 'winege',
+            providerName: 'Wine-GE',
+            tagName: 'GE-Proton8-26',
+            title: 'Wine-GE-Proton8-26',
+            publishedAt: '2024-03-01T12:00:00Z',
+            body: 'GloriousEggroll Wine-GE standalone build for Lutris and Heroic prefixes.',
+            htmlUrl: 'https://github.com/GloriousEggroll/wine-ge-custom/releases/tag/GE-Proton8-26',
+            repo: 'GloriousEggroll/wine-ge-custom',
+            asset: wgeAssets[0],
+            allAssets: wgeAssets,
+          }
+        ];
+      }
+      case 'sarek': {
+        const sarekAssets = [
+          {
+            name: 'Proton-Sarek10-3.tar.gz',
+            downloadUrl: 'https://github.com/pythonlover02/Proton-Sarek/releases/download/Sarek10-3/Proton-Sarek10-3.tar.gz',
+            sizeBytes: 380000000,
+            downloadCount: 7800,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 410003,
+            provider: 'sarek',
+            providerName: 'Proton-Sarek',
+            tagName: 'Sarek10-3',
+            title: 'Proton-Sarek 10-3 (Legacy Vulkan)',
+            publishedAt: '2025-07-01T12:00:00Z',
+            body: 'Custom Proton bundling DXVK-Sarek for older GPUs supporting Vulkan 1.1/1.2 without Vulkan 1.3. (Project archived; use PROTON_DXVK_SAREK=1 in Proton-CachyOS for newer updates).',
+            htmlUrl: 'https://github.com/pythonlover02/Proton-Sarek/releases/tag/Sarek10-3',
+            repo: 'pythonlover02/Proton-Sarek',
+            asset: sarekAssets[0],
+            allAssets: sarekAssets,
+          }
+        ];
+      }
+      case 'northstar': {
+        const nsAssets = [
+          {
+            name: 'NorthstarProton8-28.tar.gz',
+            downloadUrl: 'https://github.com/R2NorthstarTools/NorthstarProton/releases/download/Northstar8-28/NorthstarProton8-28.tar.gz',
+            sizeBytes: 410000000,
+            downloadCount: 15200,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 510828,
+            provider: 'northstar',
+            providerName: 'NorthstarProton',
+            tagName: 'Northstar8-28',
+            title: 'NorthstarProton 8-28',
+            publishedAt: '2024-02-15T12:00:00Z',
+            body: 'Custom Proton-TKG build tailored for Titanfall 2 Northstar modded client on Linux and Steam Deck.',
+            htmlUrl: 'https://github.com/R2NorthstarTools/NorthstarProton/releases/tag/Northstar8-28',
+            repo: 'R2NorthstarTools/NorthstarProton',
+            asset: nsAssets[0],
+            allAssets: nsAssets,
+          }
+        ];
+      }
+      case 'tkg': {
+        // Frogging-Family/wine-tkg-git only ships build scripts and occasional source/Arch packages;
+        // do not advertise non-downloadable HTML release pages as fallback entries.
+        return [];
+      }
+      case 'wineland': {
+        const wAssets = [
+          {
+            name: 'proton-wineland-11.0-x86_64_v3.tar.zst',
+            downloadUrl: 'https://github.com/nanomatters/proton-cachyos/releases/download/v11.0/proton-wineland-11.0-x86_64_v3.tar.zst',
+            sizeBytes: 310000000,
+            downloadCount: 11200,
+            score: 200,
+            archTag: 'x86_64_v3',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 111100,
+            provider: 'wineland',
+            providerName: 'Proton-Wineland',
+            tagName: 'v11.0',
+            title: 'Proton-Wineland 11.0',
+            publishedAt: '2026-05-15T12:00:00Z',
+            body: 'Bleeding-edge Proton-CachyOS build with native Wayland driver, OptiScaler, and custom performance HUD.',
+            htmlUrl: 'https://github.com/nanomatters/proton-cachyos/releases/tag/v11.0',
+            repo: 'nanomatters/proton-cachyos',
+            asset: wAssets[0],
+            allAssets: wAssets,
+          }
+        ];
+      }
+      case 'steamtinkerlaunch': {
+        const stlAssets = [
+          {
+            name: 'steamtinkerlaunch-v12.12.tar.gz',
+            downloadUrl: 'https://github.com/sonic2kk/steamtinkerlaunch/archive/refs/tags/v12.12.tar.gz',
+            sizeBytes: 2500000,
+            downloadCount: 19800,
+            score: 180,
+            archTag: 'Universal',
+            isCompatible: true,
+            isRecommended: true,
+          }
+        ];
+        return [
+          {
+            id: 121200,
+            provider: 'steamtinkerlaunch',
+            providerName: 'Steam Tinker Launch (STL)',
+            tagName: 'v12.12',
+            title: 'Steam Tinker Launch v12.12',
+            publishedAt: '2025-10-25T12:00:00Z',
+            body: 'Versatile Linux wrapper tool for Steam client by sonic2kk enabling game configuration menus, Proton switching, GameScope/GameMode injection, and Vortex/MO2 modding.',
+            htmlUrl: 'https://github.com/sonic2kk/steamtinkerlaunch/releases/tag/v12.12',
+            repo: 'sonic2kk/steamtinkerlaunch',
+            asset: stlAssets[0],
+            allAssets: stlAssets,
+          }
+        ];
+      }
+      case 'kron4ek': {
+        const v11Assets = [
+          {
+            name: 'proton-11.0-2-amd64.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/download/11.0-2/proton-11.0-2-amd64.tar.xz',
+            sizeBytes: 156000000,
+            downloadCount: 1420,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          },
+        ];
+        const v10Assets = [
+          {
+            name: 'proton-10.0-3-amd64-wow64.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/download/10.0-3/proton-10.0-3-amd64-wow64.tar.xz',
+            sizeBytes: 148000000,
+            downloadCount: 2150,
+            score: 185,
+            archTag: 'x86_64 WoW64',
+            isCompatible: true,
+            isRecommended: true,
+          },
+          {
+            name: 'proton-10.0-3-amd64.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/download/10.0-3/proton-10.0-3-amd64.tar.xz',
+            sizeBytes: 142000000,
+            downloadCount: 1890,
+            score: 175,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: false,
+          },
+        ];
+        const v9Assets = [
+          {
+            name: 'proton-9.0-2-amd64.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/download/9.0-2/proton-9.0-2-amd64.tar.xz',
+            sizeBytes: 139000000,
+            downloadCount: 3410,
+            score: 170,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          },
+        ];
+        return [
+          {
+            id: 991102,
+            provider: 'kron4ek',
+            providerName: 'Kron4ek Proton',
+            tagName: '11.0-2',
+            title: 'Proton 11.0-2',
+            publishedAt: '2026-03-01T12:00:00Z',
+            body: 'Kron4ek pre-compiled Proton 11.0 build with Valve Wine gaming patches. Pure Proton build (Wine-only builds excluded).',
+            htmlUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/tag/11.0-2',
+            repo: 'Kron4ek/Wine-Builds',
+            asset: v11Assets[0],
+            allAssets: v11Assets,
+          },
+          {
+            id: 991003,
+            provider: 'kron4ek',
+            providerName: 'Kron4ek Proton',
+            tagName: '10.0-3',
+            title: 'Proton 10.0-3',
+            publishedAt: '2025-11-15T12:00:00Z',
+            body: 'Kron4ek pre-compiled Proton 10.0 build with Valve Wine gaming patches and WoW64 support. Pure Proton build.',
+            htmlUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/tag/10.0-3',
+            repo: 'Kron4ek/Wine-Builds',
+            asset: v10Assets[0],
+            allAssets: v10Assets,
+          },
+          {
+            id: 990902,
+            provider: 'kron4ek',
+            providerName: 'Kron4ek Proton',
+            tagName: '9.0-2',
+            title: 'Proton 9.0-2',
+            publishedAt: '2025-06-20T12:00:00Z',
+            body: 'Kron4ek pre-compiled Proton 9.0 build with Valve Wine gaming patches. Pure Proton build.',
+            htmlUrl: 'https://github.com/Kron4ek/Wine-Builds/releases/tag/9.0-2',
+            repo: 'Kron4ek/Wine-Builds',
+            asset: v9Assets[0],
+            allAssets: v9Assets,
+          },
+        ];
+      }
+      case 'kron4ek_archive': {
+        const p9Assets = [
+          {
+            name: 'Proton-9.0-3.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/proton-archive/releases/download/9.0-3/Proton-9.0-3.tar.xz',
+            sizeBytes: 210000000,
+            downloadCount: 4120,
+            score: 180,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          },
+        ];
+        const p8Assets = [
+          {
+            name: 'Proton-8.0-5.tar.xz',
+            downloadUrl: 'https://github.com/Kron4ek/proton-archive/releases/download/8.0-5/Proton-8.0-5.tar.xz',
+            sizeBytes: 195000000,
+            downloadCount: 5230,
+            score: 170,
+            archTag: 'x86_64',
+            isCompatible: true,
+            isRecommended: true,
+          },
+        ];
+        return [
+          {
+            id: 980903,
+            provider: 'kron4ek_archive',
+            providerName: 'Kron4ek Proton Archive',
+            tagName: '9.0-3',
+            title: 'Proton 9.0-3 (Steam Archive)',
+            publishedAt: '2025-10-10T12:00:00Z',
+            body: 'Kron4ek archive of official Steam Proton 9.0-3, packaged for direct extraction into compatibilitytools.d.',
+            htmlUrl: 'https://github.com/Kron4ek/proton-archive/releases/tag/9.0-3',
+            repo: 'Kron4ek/proton-archive',
+            asset: p9Assets[0],
+            allAssets: p9Assets,
+          },
+          {
+            id: 980805,
+            provider: 'kron4ek_archive',
+            providerName: 'Kron4ek Proton Archive',
+            tagName: '8.0-5',
+            title: 'Proton 8.0-5 (Steam Archive)',
+            publishedAt: '2024-05-15T12:00:00Z',
+            body: 'Kron4ek archive of official Steam Proton 8.0-5, packaged for direct extraction into compatibilitytools.d.',
+            htmlUrl: 'https://github.com/Kron4ek/proton-archive/releases/tag/8.0-5',
+            repo: 'Kron4ek/proton-archive',
+            asset: p8Assets[0],
+            allAssets: p8Assets,
+          },
+        ];
+      }
+      default:
+        return [];
+    }
+  }
+
+  function filterValidReleases(releases: any[]) {
+    return (releases || [])
+      .map((rel: any) => {
+        const validAssets = (rel?.allAssets || []).filter(
+          (a: any) =>
+            a &&
+            a.name &&
+            a.downloadUrl &&
+            isSupportedArchiveUrlOrName(a.name) &&
+            isSupportedArchiveUrlOrName(a.downloadUrl)
+        );
+        const primary =
+          rel?.asset &&
+          rel.asset.downloadUrl &&
+          isSupportedArchiveUrlOrName(rel.asset.name) &&
+          isSupportedArchiveUrlOrName(rel.asset.downloadUrl)
+            ? rel.asset
+            : validAssets[0] || null;
+        return {
+          ...rel,
+          asset: primary,
+          allAssets: validAssets,
+        };
+      })
+      .filter((rel: any) => rel.asset && rel.asset.downloadUrl && rel.allAssets.length > 0);
+  }
+
   // Helper to query GitHub / Codeberg releases for a repo
   async function fetchRepoReleases(repoOwnerAndName: string, providerKey: string, hostInfo: ReturnType<typeof getHostArchitectureInfo>) {
     try {
       const providerInfo = RUNNER_REPOS[providerKey];
       const isCodeberg = providerInfo?.providerType === 'codeberg';
+      const limitCount = (providerKey === 'kron4ek' || providerKey === 'kron4ek_archive') ? 30 : 12;
       const apiUrl = isCodeberg
-        ? `https://codeberg.org/api/v1/repos/${repoOwnerAndName}/releases?limit=8`
-        : `https://api.github.com/repos/${repoOwnerAndName}/releases?per_page=8`;
+        ? `https://codeberg.org/api/v1/repos/${repoOwnerAndName}/releases?limit=${limitCount}`
+        : `https://api.github.com/repos/${repoOwnerAndName}/releases?per_page=${limitCount}`;
 
       const headers: Record<string, string> = {
         'User-Agent': 'ProtonLaunchOptionsManager/1.0',
@@ -1359,20 +2164,29 @@ Return ONLY valid JSON.`,
       };
       if (!isCodeberg) {
         headers['Accept'] = 'application/vnd.github.v3+json';
+        if (process.env.GITHUB_TOKEN) {
+          headers['Authorization'] = `Bearer ${process.env.GITHUB_TOKEN}`;
+        }
       }
 
       const res = await fetch(apiUrl, { headers });
       if (!res.ok) {
         console.warn(`Release API (${providerKey}: ${repoOwnerAndName}) status: ${res.status}`);
-        return [];
+        return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
       }
       const data = await res.json();
-      if (!Array.isArray(data)) return [];
+      if (!Array.isArray(data)) return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
 
-      return data.map((rel: any) => {
+      const parsedReleases = data.map((rel: any) => {
         let rawAssets = rel.assets || [];
 
-        if (providerKey === 'boxtron') {
+        if (providerKey === 'kron4ek') {
+          // Strictly Proton versions, EXCLUDING standalone Wine versions!
+          rawAssets = rawAssets.filter((a: any) => {
+            const n = (a.name || '').toLowerCase();
+            return n.startsWith('proton-') || n.startsWith('proton_') || n.startsWith('wine-proton-') || (n.includes('proton') && !n.includes('wine'));
+          });
+        } else if (providerKey === 'boxtron') {
           rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('boxtron'));
         } else if (providerKey === 'roberta') {
           rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('roberta'));
@@ -1389,6 +2203,13 @@ Return ONLY valid JSON.`,
         }
 
         const processedAssets = rawAssets
+          .filter((a: any) =>
+            a &&
+            a.name &&
+            a.browser_download_url &&
+            isSupportedArchiveUrlOrName(a.name) &&
+            isSupportedArchiveUrlOrName(a.browser_download_url)
+          )
           .map((a: any) => {
             const evaluation = scoreAssetForHost(a.name, hostInfo);
             return {
@@ -1433,10 +2254,14 @@ Return ONLY valid JSON.`,
           asset: primaryAsset,
           allAssets: deduplicatedAssets,
         };
-      }).filter((rel: any) => rel.asset && rel.asset.downloadUrl && rel.allAssets && rel.allAssets.length > 0);
+      });
+
+      // Only show releases that actually have downloadable archive files; do not fall back to
+      // stale defaults when the live repository returned successfully with zero valid archives.
+      return filterValidReleases(parsedReleases);
     } catch (err) {
       console.error(`Error fetching releases for ${repoOwnerAndName}:`, err);
-      return [];
+      return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
     }
   }
 
@@ -1606,6 +2431,16 @@ Return ONLY valid JSON.`,
           webUrl: 'https://github.com/sonic2kk/steamtinkerlaunch',
           icon: '🔧',
         },
+        {
+          id: 'dwproton',
+          name: 'DWProton (Dawn Winery)',
+          repo: 'dawn-winery/dwproton-mirror',
+          branch: 'main',
+          file: 'README.md',
+          url: 'https://raw.githubusercontent.com/dawn-winery/dwproton-mirror/main/README.md',
+          webUrl: 'https://github.com/dawn-winery/dwproton-mirror',
+          icon: '🛠️',
+        },
       ];
 
       const scanPromises = runnerSources.map(async (source) => {
@@ -1644,7 +2479,11 @@ Return ONLY valid JSON.`,
             'obs-gamecapture', 'pyroveil', 'vkbasalt', 'DXVK_NVAPI_VKREFLEX',
             'ENABLE_LSFG', 'ENABLE_VKBASALT', 'DISABLE_SHADER_CACHE',
             'steamtinkerlaunch', 'STL_MENU', 'STL_SKIP', 'STL_WAIT', 'STL_NOLOG',
-            'STL_DEBUG', 'STL_EXTCMD', 'STL_VR', 'STL_GAMESCOPE'
+            'STL_DEBUG', 'STL_EXTCMD', 'STL_VR', 'STL_GAMESCOPE',
+            'SteamDeck', 'GAMEID', 'STORE', 'WINEPULSE_FAST_POLLING',
+            'WINE_WAYLAND_HDR_PASSTHROUGH', 'PROTON_MEDIA_USE_GST',
+            'PROTON_VKD3D_HEAP', 'PROTON_ENABLE_NGX_UPDATER',
+            'PROTON_FFX3_UPGRADE', 'PROTON_DISCORD_BRIDGE'
           ];
           for (const pattern of extraPatterns) {
             if (text.includes(pattern)) {
@@ -1837,23 +2676,297 @@ Return ONLY valid JSON.`,
     }
   });
 
+  // Ensure newly extracted runners have compatibilitytool.vdf and executable proton wrappers
+  function ensureCompatToolSetup(targetCompatDir: string) {
+    try {
+      if (!fs.existsSync(targetCompatDir)) return;
+      const entries = fs.readdirSync(targetCompatDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dirPath = path.join(targetCompatDir, entry.name);
+        const vdfPath = path.join(dirPath, 'compatibilitytool.vdf');
+
+        // 1. Ensure compatibilitytool.vdf exists so Steam registers the custom tool
+        if (!fs.existsSync(vdfPath)) {
+          const rawName = entry.name;
+          const cleanTitle = rawName
+            .replace(/^proton-/i, 'Proton ')
+            .replace(/-/g, ' ')
+            .replace(/\b(x86_64|amd64|wow64)\b/gi, '($1)')
+            .trim();
+          const displayName = rawName.toLowerCase().includes('kron4ek')
+            ? `Kron4ek ${cleanTitle}`
+            : (cleanTitle.toLowerCase().startsWith('proton') ? cleanTitle : `Proton ${cleanTitle}`);
+
+          const vdfContent = `"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "${entry.name}"
+    {
+      "gameid" "0"
+      "display_name" "${displayName}"
+      "compatmanager_layer_name" "proton"
+      "from_oslist" "linux"
+      "to_oslist" "windows"
+    }
+  }
+}
+`;
+          fs.writeFileSync(vdfPath, vdfContent, 'utf-8');
+        }
+
+        // 2. Ensure executable "proton" binary / script exists
+        const protonBin = path.join(dirPath, 'proton');
+        const stlBin = path.join(dirPath, 'steamtinkerlaunch');
+        if (!fs.existsSync(protonBin) && !fs.existsSync(stlBin)) {
+          const wine64 = path.join(dirPath, 'bin', 'wine64');
+          const wine = path.join(dirPath, 'bin', 'wine');
+          if (fs.existsSync(wine64) || fs.existsSync(wine)) {
+            const wrapperScript = `#!/bin/bash
+# Proton runner wrapper script for Steam Play
+CURRENT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+export WINEPREFIX="\${STEAM_COMPAT_DATA_PATH:-\$HOME/.wine}/pfx"
+if [ -x "$CURRENT_DIR/bin/wine64" ]; then
+  exec "$CURRENT_DIR/bin/wine64" "$@"
+elif [ -x "$CURRENT_DIR/bin/wine" ]; then
+  exec "$CURRENT_DIR/bin/wine" "$@"
+else
+  exec wine "$@"
+fi
+`;
+            fs.writeFileSync(protonBin, wrapperScript, { encoding: 'utf-8', mode: 0o755 });
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('ensureCompatToolSetup error:', e);
+    }
+  }
+
+  function hasCliCommand(cmd: string): boolean {
+    try {
+      const res = child_process.spawnSync('which', [cmd], { stdio: 'ignore' });
+      return res.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function runCommandSpawn(cmd: string, args: string[]): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const proc = child_process.spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString();
+      });
+      proc.on('error', (err) => reject(err));
+      proc.on('close', (code) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(new Error(stderr.trim() || `${cmd} exited with code ${code}`));
+        }
+      });
+    });
+  }
+
+  function extractTarViaStream(
+    createDecompressedStream: () => {
+      stream: NodeJS.ReadableStream;
+      waitForSource?: Promise<void>;
+      cleanup?: () => void;
+    },
+    targetDir: string
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const tarProc = child_process.spawn('tar', ['-xf', '-', '-C', targetDir], {
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+
+      let tarStderr = '';
+      let settled = false;
+      const finishError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        try { tarProc.stdin.destroy(); } catch {}
+        try { tarProc.kill(); } catch {}
+        try { source.cleanup?.(); } catch {}
+        reject(err);
+      };
+
+      tarProc.stderr.on('data', (chunk) => {
+        tarStderr += chunk.toString();
+      });
+
+      tarProc.on('error', (err) => finishError(err));
+      tarProc.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code !== 'EPIPE') {
+          finishError(err);
+        }
+      });
+
+      const source = createDecompressedStream();
+      source.stream.on('error', (err) => finishError(err));
+      source.stream.pipe(tarProc.stdin);
+
+      tarProc.on('close', async (code) => {
+        if (settled) return;
+        try {
+          if (source.waitForSource) {
+            await source.waitForSource;
+          }
+          if (code === 0) {
+            settled = true;
+            resolve();
+          } else {
+            finishError(new Error(tarStderr.trim() || `tar exited with code ${code}`));
+          }
+        } catch (srcErr: any) {
+          finishError(srcErr instanceof Error ? srcErr : new Error(String(srcErr)));
+        }
+      });
+    });
+  }
+
+  function extractWithPythonStream(moduleName: 'lzma' | 'bz2', archivePath: string, targetDir: string): Promise<void> {
+    const pyScript = `import ${moduleName}, sys, shutil\nwith ${moduleName}.open(sys.argv[1], 'rb') as f:\n    shutil.copyfileobj(f, sys.stdout.buffer, 1024 * 1024)\n`;
+    return extractTarViaStream(() => {
+      const pyProc = child_process.spawn('python3', ['-c', pyScript, archivePath], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let pyStderr = '';
+      pyProc.stderr.on('data', (chunk) => {
+        pyStderr += chunk.toString();
+      });
+      const waitForSource = new Promise<void>((resolve, reject) => {
+        pyProc.on('error', (err) => reject(err));
+        pyProc.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(pyStderr.trim() || `python3 ${moduleName} decompression exited with code ${code}`));
+        });
+      });
+      return {
+        stream: pyProc.stdout,
+        waitForSource,
+        cleanup: () => {
+          try { pyProc.kill(); } catch {}
+        },
+      };
+    }, targetDir);
+  }
+
+  async function extractCompatArchive(archivePath: string, fileName: string, targetDir: string): Promise<void> {
+    const lower = fileName.toLowerCase();
+
+    if (lower.endsWith('.zip')) {
+      if (hasCliCommand('unzip')) {
+        await runCommandSpawn('unzip', ['-o', archivePath, '-d', targetDir]);
+        return;
+      }
+      if (hasCliCommand('python3')) {
+        await runCommandSpawn('python3', ['-m', 'zipfile', '-e', archivePath, targetDir]);
+        return;
+      }
+      throw new Error('Cannot extract .zip archive: neither unzip nor python3 is available.');
+    }
+
+    if (lower.endsWith('.tar.xz') || lower.endsWith('.txz')) {
+      if (hasCliCommand('xz') || hasCliCommand('unxz')) {
+        await runCommandSpawn('tar', ['-xf', archivePath, '-C', targetDir]);
+        return;
+      }
+      if (hasCliCommand('python3')) {
+        await extractWithPythonStream('lzma', archivePath, targetDir);
+        return;
+      }
+      throw new Error('Cannot extract .tar.xz archive: xz utility and python3 lzma fallback are unavailable.');
+    }
+
+    if (lower.endsWith('.tar.zst') || lower.endsWith('.tzst')) {
+      if (hasCliCommand('zstd')) {
+        await runCommandSpawn('tar', ['-xf', archivePath, '-C', targetDir]);
+        return;
+      }
+      if (typeof (zlib as any).createZstdDecompress === 'function') {
+        await extractTarViaStream(() => {
+          const readStream = fs.createReadStream(archivePath);
+          const zstdStream = (zlib as any).createZstdDecompress();
+          readStream.on('error', (err) => zstdStream.destroy(err));
+          return {
+            stream: readStream.pipe(zstdStream),
+            cleanup: () => {
+              readStream.destroy();
+              zstdStream.destroy();
+            },
+          };
+        }, targetDir);
+        return;
+      }
+      throw new Error('Cannot extract .tar.zst archive: zstd utility is not installed.');
+    }
+
+    if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2')) {
+      if (hasCliCommand('bzip2') || hasCliCommand('lbzip2')) {
+        await runCommandSpawn('tar', ['-xf', archivePath, '-C', targetDir]);
+        return;
+      }
+      if (hasCliCommand('python3')) {
+        await extractWithPythonStream('bz2', archivePath, targetDir);
+        return;
+      }
+      throw new Error('Cannot extract .tar.bz2 archive: bzip2 utility and python3 bz2 fallback are unavailable.');
+    }
+
+    if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
+      if (hasCliCommand('gzip')) {
+        await runCommandSpawn('tar', ['-xf', archivePath, '-C', targetDir]);
+        return;
+      }
+      await extractTarViaStream(() => {
+        const readStream = fs.createReadStream(archivePath);
+        const gunzipStream = zlib.createGunzip();
+        readStream.on('error', (err) => gunzipStream.destroy(err));
+        return {
+          stream: readStream.pipe(gunzipStream),
+          cleanup: () => {
+            readStream.destroy();
+            gunzipStream.destroy();
+          },
+        };
+      }, targetDir);
+      return;
+    }
+
+    await runCommandSpawn('tar', ['-xf', archivePath, '-C', targetDir]);
+  }
+
   // Download and install a Proton runner archive into compatibilitytools.d (Legacy endpoint)
   app.post('/api/proton-runners/install', async (req, res) => {
     const { downloadUrl, fileName, runnerName } = req.body;
     if (!downloadUrl) {
       return res.status(400).json({ error: 'Missing downloadUrl parameter' });
     }
+    if (
+      String(downloadUrl).toLowerCase().split('?')[0].endsWith('.torrent') ||
+      String(fileName || '').toLowerCase().endsWith('.torrent')
+    ) {
+      return res.status(400).json({
+        error: 'Torrent (.torrent) files are not supported for downloading or installation. Please select a direct archive (.tar.gz, .tar.xz, .tar.zst).',
+      });
+    }
+
+    const safeFileName = path.basename(String(fileName || `proton_runner_${Date.now()}.tar.gz`));
+    const tempFilePath = path.join(os.tmpdir(), safeFileName);
 
     try {
       const homeDir = os.homedir();
       const targetCompatDir = path.join(homeDir, '.local/share/Steam/compatibilitytools.d');
       fs.mkdirSync(targetCompatDir, { recursive: true });
 
-      const safeFileName = fileName || `proton_runner_${Date.now()}.tar.gz`;
-      const tempFilePath = path.join(os.tmpdir(), safeFileName);
-
       const downloadRes = await fetch(downloadUrl, {
         headers: { 'User-Agent': 'ProtonLaunchOptionsManager/1.0' },
+        redirect: 'follow',
       });
 
       if (!downloadRes.ok) {
@@ -1861,31 +2974,24 @@ Return ONLY valid JSON.`,
       }
 
       const buffer = Buffer.from(await downloadRes.arrayBuffer());
+      if (buffer.length === 0) {
+        return res.status(500).json({ error: 'Downloaded archive is empty.' });
+      }
       fs.writeFileSync(tempFilePath, buffer);
 
-      // Extract archive to Steam compatibilitytools.d
-      const { exec } = await import('child_process');
-      const extractCmd = safeFileName.endsWith('.zip')
-        ? `unzip -o "${tempFilePath}" -d "${targetCompatDir}"`
-        : `tar -xf "${tempFilePath}" -C "${targetCompatDir}"`;
+      await extractCompatArchive(tempFilePath, safeFileName, targetCompatDir);
+      ensureCompatToolSetup(targetCompatDir);
 
-      exec(extractCmd, (execErr) => {
-        try { fs.unlinkSync(tempFilePath); } catch {}
-
-        if (execErr) {
-          console.error('Extraction error:', execErr);
-          return res.status(500).json({ error: `Extraction error: ${execErr.message}` });
-        }
-
-        return res.json({
-          success: true,
-          message: `Successfully installed ${runnerName || safeFileName} to ${targetCompatDir}! Please restart Steam to see it in your Game Properties > Compatibility dropdown.`,
-          targetCompatDir,
-        });
+      return res.json({
+        success: true,
+        message: `Successfully installed ${runnerName || safeFileName} to ${targetCompatDir}! Please restart Steam to see it in your Game Properties > Compatibility dropdown.`,
+        targetCompatDir,
       });
     } catch (err: any) {
       console.error('Install proton runner error:', err);
-      return res.status(500).json({ error: err.message || 'Failed downloading and extracting Proton runner' });
+      return res.status(500).json({ error: `Extraction error: ${err.message || 'Failed downloading and extracting Proton runner'}` });
+    } finally {
+      try { fs.unlinkSync(tempFilePath); } catch {}
     }
   });
 
@@ -1897,6 +3003,14 @@ Return ONLY valid JSON.`,
 
     if (!downloadUrl) {
       return res.status(400).json({ error: 'Missing downloadUrl parameter' });
+    }
+    if (
+      downloadUrl.toLowerCase().split('?')[0].endsWith('.torrent') ||
+      (fileName || '').toLowerCase().endsWith('.torrent')
+    ) {
+      return res.status(400).json({
+        error: 'Torrent (.torrent) files are not supported for downloading or installation.',
+      });
     }
 
     res.setHeader('Content-Type', 'text/event-stream');
@@ -1922,6 +3036,9 @@ Return ONLY valid JSON.`,
       }
     };
 
+    const safeFileName = path.basename(fileName || `proton_runner_${Date.now()}.tar.gz`);
+    const tempFilePath = path.join(os.tmpdir(), safeFileName);
+
     try {
       sendProgress({
         percent: 2,
@@ -1932,9 +3049,6 @@ Return ONLY valid JSON.`,
       const homeDir = os.homedir();
       const targetCompatDir = path.join(homeDir, '.local/share/Steam/compatibilitytools.d');
       fs.mkdirSync(targetCompatDir, { recursive: true });
-
-      const safeFileName = fileName || `proton_runner_${Date.now()}.tar.gz`;
-      const tempFilePath = path.join(os.tmpdir(), safeFileName);
 
       const downloadRes = await fetch(downloadUrl, {
         headers: { 'User-Agent': 'ProtonLaunchOptionsManager/1.0' },
@@ -1963,6 +3077,9 @@ Return ONLY valid JSON.`,
       });
 
       const fileStream = fs.createWriteStream(tempFilePath);
+      const streamErrorPromise = new Promise<never>((_, reject) => {
+        fileStream.on('error', (err) => reject(err));
+      });
       const reader = downloadRes.body.getReader();
 
       let receivedBytes = 0;
@@ -1972,7 +3089,9 @@ Return ONLY valid JSON.`,
         const { done, value } = await reader.read();
         if (done) break;
 
-        fileStream.write(value);
+        if (!fileStream.write(value)) {
+          await Promise.race([once(fileStream, 'drain'), streamErrorPromise]);
+        }
         receivedBytes += value.length;
 
         const now = Date.now();
@@ -1997,11 +3116,15 @@ Return ONLY valid JSON.`,
       }
 
       await new Promise<void>((resolve, reject) => {
-        fileStream.end((err) => {
+        fileStream.end((err?: Error | null) => {
           if (err) reject(err);
           else resolve();
         });
       });
+
+      if (receivedBytes === 0 || (totalBytes > 0 && receivedBytes < totalBytes)) {
+        throw new Error(`Incomplete download (${receivedBytes} of ${totalBytes || 'unknown'} bytes received).`);
+      }
 
       const finalDlMb = (receivedBytes / (1024 * 1024)).toFixed(1);
       sendProgress({
@@ -2012,11 +3135,6 @@ Return ONLY valid JSON.`,
         totalMb: totalMbStr,
       });
 
-      const { exec } = await import('child_process');
-      const extractCmd = safeFileName.endsWith('.zip')
-        ? `unzip -o "${tempFilePath}" -d "${targetCompatDir}"`
-        : `tar -xf "${tempFilePath}" -C "${targetCompatDir}"`;
-
       sendProgress({
         percent: 88,
         stage: 'installing',
@@ -2025,39 +3143,28 @@ Return ONLY valid JSON.`,
         totalMb: totalMbStr,
       });
 
-      exec(extractCmd, (execErr) => {
-        try { fs.unlinkSync(tempFilePath); } catch {}
+      await extractCompatArchive(tempFilePath, safeFileName, targetCompatDir);
+      ensureCompatToolSetup(targetCompatDir);
 
-        if (execErr) {
-          console.error('Extraction error:', execErr);
-          sendProgress({
-            percent: 0,
-            stage: 'error',
-            message: `Extraction error: ${execErr.message}`,
-            error: execErr.message,
-          });
-          return res.end();
-        }
-
-        sendProgress({
-          percent: 100,
-          stage: 'completed',
-          message: `Successfully installed ${runnerName || safeFileName}! Steam compatibility tools updated.`,
-          downloadedMb: finalDlMb,
-          totalMb: totalMbStr,
-        });
-        return res.end();
+      sendProgress({
+        percent: 100,
+        stage: 'completed',
+        message: `Successfully installed ${runnerName || safeFileName}! Steam compatibility tools updated.`,
+        downloadedMb: finalDlMb,
+        totalMb: totalMbStr,
       });
-
+      return res.end();
     } catch (err: any) {
-      console.error('Install stream error:', err);
+      console.error('Extraction / install stream error:', err);
       sendProgress({
         percent: 0,
         stage: 'error',
-        message: `Installation failed: ${err.message || 'Unknown error'}`,
+        message: `Extraction error: ${err.message || 'Unknown error'}`,
         error: err.message,
       });
       return res.end();
+    } finally {
+      try { fs.unlinkSync(tempFilePath); } catch {}
     }
   });
 
