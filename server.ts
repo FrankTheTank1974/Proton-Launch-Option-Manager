@@ -1,13 +1,26 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import child_process from 'child_process';
+import dns from 'dns';
+import net from 'net';
 import zlib from 'zlib';
 import { once } from 'events';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { getProtonDbAdviceForGame } from './src/data/protonDbKnowledge';
+
+// Prefer IPv4 first and allow a longer Happy Eyeballs attempt window to prevent
+// Node.js/undici AggregateError [ETIMEDOUT] on dual-stack hosts (e.g. codeberg.org)
+// when IPv6 routing is slow or unavailable.
+try {
+  dns.setDefaultResultOrder('ipv4first');
+  if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(1500);
+  }
+} catch {}
 
 async function startServer() {
   const app = express();
@@ -1075,7 +1088,15 @@ Return ONLY valid JSON.`,
   }
 
   // Known Proton runner repositories on GitHub / Codeberg
-  const RUNNER_REPOS: Record<string, { name: string; repo: string; providerType?: 'github' | 'codeberg'; desc: string; icon: string }> = {
+  const RUNNER_REPOS: Record<string, {
+    name: string;
+    repo: string;
+    providerType?: 'github' | 'codeberg';
+    fallbackRepo?: string;
+    fallbackProviderType?: 'github' | 'codeberg';
+    desc: string;
+    icon: string;
+  }> = {
     ge: {
       name: 'GE-Proton (Proton GE)',
       repo: 'GloriousEggroll/proton-ge-custom',
@@ -1101,6 +1122,8 @@ Return ONLY valid JSON.`,
       name: 'Luxtorpeda',
       repo: 'luxtorpeda/luxtorpeda',
       providerType: 'codeberg',
+      fallbackRepo: 'luxtorpeda-dev/luxtorpeda',
+      fallbackProviderType: 'github',
       desc: 'Steam compatibility tool that enables running native Linux game engines for Windows/DOS games on Steam.',
       icon: '🚀',
     },
@@ -1679,11 +1702,11 @@ Return ONLY valid JSON.`,
         ];
       }
       case 'luxtorpeda': {
-        const l69 = [
+        const l76 = [
           {
-            name: 'luxtorpeda-v69.0.0.tar.xz',
-            downloadUrl: 'https://codeberg.org/luxtorpeda/luxtorpeda/releases/download/v69.0.0/luxtorpeda-v69.0.0.tar.xz',
-            sizeBytes: 15000000,
+            name: 'luxtorpeda-v76.3.0.tar.xz',
+            downloadUrl: 'https://github.com/luxtorpeda-dev/luxtorpeda/releases/download/v76.3.0/luxtorpeda-v76.3.0.tar.xz',
+            sizeBytes: 23429136,
             downloadCount: 18900,
             score: 180,
             archTag: 'x86_64',
@@ -1693,17 +1716,17 @@ Return ONLY valid JSON.`,
         ];
         return [
           {
-            id: 616900,
+            id: 617630,
             provider: 'luxtorpeda',
             providerName: 'Luxtorpeda',
-            tagName: 'v69.0.0',
-            title: 'Luxtorpeda v69.0.0',
-            publishedAt: '2026-01-10T12:00:00Z',
-            body: 'Steam compatibility tool to run native Linux game engines for Windows/DOS games seamlessly.',
-            htmlUrl: 'https://codeberg.org/luxtorpeda/luxtorpeda/releases/tag/v69.0.0',
-            repo: 'luxtorpeda/luxtorpeda',
-            asset: l69[0],
-            allAssets: l69,
+            tagName: 'v76.3.0',
+            title: 'Luxtorpeda v76.3.0',
+            publishedAt: '2026-05-10T02:44:39Z',
+            body: 'Steam compatibility tool to run native Linux game engines for Windows/DOS games seamlessly (GitHub mirror fallback).',
+            htmlUrl: 'https://github.com/luxtorpeda-dev/luxtorpeda/releases/tag/v76.3.0',
+            repo: 'luxtorpeda-dev/luxtorpeda',
+            asset: l76[0],
+            allAssets: l76,
           }
         ];
       }
@@ -2148,145 +2171,461 @@ Return ONLY valid JSON.`,
       .filter((rel: any) => rel.asset && rel.asset.downloadUrl && rel.allAssets.length > 0);
   }
 
-  // Helper to query GitHub / Codeberg releases for a repo
-  async function fetchRepoReleases(repoOwnerAndName: string, providerKey: string, hostInfo: ReturnType<typeof getHostArchitectureInfo>) {
-    try {
-      const providerInfo = RUNNER_REPOS[providerKey];
-      const isCodeberg = providerInfo?.providerType === 'codeberg';
-      const limitCount = (providerKey === 'kron4ek' || providerKey === 'kron4ek_archive') ? 30 : 12;
-      const apiUrl = isCodeberg
-        ? `https://codeberg.org/api/v1/repos/${repoOwnerAndName}/releases?limit=${limitCount}`
-        : `https://api.github.com/repos/${repoOwnerAndName}/releases?per_page=${limitCount}`;
+  const RELEASE_CACHE_TTL_MS = 15 * 60 * 1000;
+  const FALLBACK_CACHE_TTL_MS = 2 * 60 * 1000;
 
-      const headers: Record<string, string> = {
-        'User-Agent': 'ProtonLaunchOptionsManager/1.0',
-        'Accept': 'application/json',
-      };
-      if (!isCodeberg) {
-        headers['Accept'] = 'application/vnd.github.v3+json';
-        if (process.env.GITHUB_TOKEN) {
-          headers['Authorization'] = `Bearer ${process.env.GITHUB_TOKEN}`;
-        }
-      }
+  interface RepoReleaseCacheEntry {
+    releases: any[];
+    fetchedAt: number;
+    etag?: string;
+    source: 'api' | 'atom' | 'fallback';
+  }
 
-      const res = await fetch(apiUrl, { headers });
-      if (!res.ok) {
-        console.warn(`Release API (${providerKey}: ${repoOwnerAndName}) status: ${res.status}`);
-        return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
-      }
-      const data = await res.json();
-      if (!Array.isArray(data)) return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
+  const releaseCache = new Map<string, RepoReleaseCacheEntry>();
+  const inFlightReleaseFetches = new Map<string, Promise<any[]>>();
+  let githubRateLimitResetAt = 0;
+  let lastGitHubRateLimitWarnAt = 0;
 
-      const parsedReleases = data.map((rel: any) => {
-        let rawAssets = rel.assets || [];
+  function warnGitHubRateLimitOnce(resetAtMs: number) {
+    const now = Date.now();
+    if (now - lastGitHubRateLimitWarnAt < 60 * 1000) return;
+    lastGitHubRateLimitWarnAt = now;
+    const resetTime = new Date(resetAtMs).toLocaleTimeString();
+    console.warn(
+      `GitHub REST API rate limit reached (resets around ${resetTime}). Falling back to cached / public release feeds. Tip: set an optional GITHUB_TOKEN in .env for 5,000 req/hr.`
+    );
+  }
 
-        if (providerKey === 'kron4ek') {
-          // Strictly Proton versions, EXCLUDING standalone Wine versions!
-          rawAssets = rawAssets.filter((a: any) => {
-            const n = (a.name || '').toLowerCase();
-            return n.startsWith('proton-') || n.startsWith('proton_') || n.startsWith('wine-proton-') || (n.includes('proton') && !n.includes('wine'));
-          });
-        } else if (providerKey === 'boxtron') {
-          rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('boxtron'));
-        } else if (providerKey === 'roberta') {
-          rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('roberta'));
-        } else if (providerKey === 'steamtinkerlaunch' && rawAssets.length === 0) {
-          const tag = rel.tag_name || 'latest';
-          rawAssets = [
-            {
-              name: `steamtinkerlaunch-${tag}.tar.gz`,
-              browser_download_url: `https://github.com/${repoOwnerAndName}/archive/refs/tags/${tag}.tar.gz`,
-              size: 1572864,
-              download_count: 0,
-            }
-          ];
-        }
+  function formatFetchErrorSummary(err: unknown): string {
+    if (!err || typeof err !== 'object') return String(err);
+    const e = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string; name?: string } };
+    const code = e.cause?.code || e.code || e.cause?.name || e.name;
+    const msg = e.cause?.message || e.message || 'Unknown network error';
+    return code ? `${code}${msg && msg !== code ? ` (${msg})` : ''}` : msg;
+  }
 
-        const processedAssets = rawAssets
-          .filter((a: any) =>
-            a &&
-            a.name &&
-            a.browser_download_url &&
-            isSupportedArchiveUrlOrName(a.name) &&
-            isSupportedArchiveUrlOrName(a.browser_download_url)
-          )
-          .map((a: any) => {
-            const evaluation = scoreAssetForHost(a.name, hostInfo);
-            return {
-              name: a.name,
-              downloadUrl: a.browser_download_url,
-              sizeBytes: a.size,
-              downloadCount: a.download_count,
-              score: evaluation.score,
-              archTag: evaluation.archTag,
-              isCompatible: evaluation.isCompatible,
-              isRecommended: evaluation.isRecommended,
-            };
-          })
-          .filter((a: any) => a.score > -9000);
+  function decodeXmlEntities(text: string): string {
+    return text
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#x27;/g, "'");
+  }
 
-        // Sort by score descending (so tar.zst and recommended archs come first)
-        processedAssets.sort((a: any, b: any) => b.score - a.score);
+  function parseHumanFileSize(label?: string | null): number {
+    if (!label) return 0;
+    const match = label.match(/(\d+(?:\.\d+)?)\s*(Bytes|B|KB|KiB|MB|MiB|GB|GiB)/i);
+    if (!match) return 0;
+    const value = parseFloat(match[1]);
+    const unit = match[2].toLowerCase();
+    if (unit === 'gb' || unit === 'gib') return Math.round(value * 1024 * 1024 * 1024);
+    if (unit === 'mb' || unit === 'mib') return Math.round(value * 1024 * 1024);
+    if (unit === 'kb' || unit === 'kib') return Math.round(value * 1024);
+    return Math.round(value);
+  }
 
-        // Deduplicate assets for the same build/stem, keeping the highest scoring format (e.g. tar.zst over tar.gz)
-        const seenStems = new Set<string>();
-        const deduplicatedAssets: typeof processedAssets = [];
-        for (const asset of processedAssets) {
-          const stemKey = `${getAssetStem(asset.name)}_${asset.archTag}`;
-          if (!seenStems.has(stemKey)) {
-            seenStems.add(stemKey);
-            deduplicatedAssets.push(asset);
+  function parseRawReleaseList(
+    data: any[],
+    repoOwnerAndName: string,
+    providerKey: string,
+    isCodeberg: boolean,
+    hostInfo: ReturnType<typeof getHostArchitectureInfo>
+  ) {
+    const parsedReleases = data.map((rel: any) => {
+      let rawAssets = rel.assets || [];
+
+      if (providerKey === 'kron4ek') {
+        // Strictly Proton versions, EXCLUDING standalone Wine versions!
+        rawAssets = rawAssets.filter((a: any) => {
+          const n = (a.name || '').toLowerCase();
+          return n.startsWith('proton-') || n.startsWith('proton_') || n.startsWith('wine-proton-') || (n.includes('proton') && !n.includes('wine'));
+        });
+      } else if (providerKey === 'boxtron') {
+        rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('boxtron'));
+      } else if (providerKey === 'roberta') {
+        rawAssets = rawAssets.filter((a: any) => a.name && a.name.toLowerCase().startsWith('roberta'));
+      } else if (providerKey === 'steamtinkerlaunch' && rawAssets.length === 0) {
+        const tag = rel.tag_name || 'latest';
+        rawAssets = [
+          {
+            name: `steamtinkerlaunch-${tag}.tar.gz`,
+            browser_download_url: `https://github.com/${repoOwnerAndName}/archive/refs/tags/${tag}.tar.gz`,
+            size: 1572864,
+            download_count: 0,
           }
-        }
+        ];
+      }
 
-        const primaryAsset = deduplicatedAssets[0] || null;
+      const processedAssets = rawAssets
+        .filter((a: any) =>
+          a &&
+          a.name &&
+          a.browser_download_url &&
+          isSupportedArchiveUrlOrName(a.name) &&
+          isSupportedArchiveUrlOrName(a.browser_download_url)
+        )
+        .map((a: any) => {
+          const evaluation = scoreAssetForHost(a.name, hostInfo);
+          return {
+            name: a.name,
+            downloadUrl: a.browser_download_url,
+            sizeBytes: a.size,
+            downloadCount: a.download_count,
+            score: evaluation.score,
+            archTag: evaluation.archTag,
+            isCompatible: evaluation.isCompatible,
+            isRecommended: evaluation.isRecommended,
+          };
+        })
+        .filter((a: any) => a.score > -9000);
+
+      // Sort by score descending (so tar.zst and recommended archs come first)
+      processedAssets.sort((a: any, b: any) => b.score - a.score);
+
+      // Deduplicate assets for the same build/stem, keeping the highest scoring format (e.g. tar.zst over tar.gz)
+      const seenStems = new Set<string>();
+      const deduplicatedAssets: typeof processedAssets = [];
+      for (const asset of processedAssets) {
+        const stemKey = `${getAssetStem(asset.name)}_${asset.archTag}`;
+        if (!seenStems.has(stemKey)) {
+          seenStems.add(stemKey);
+          deduplicatedAssets.push(asset);
+        }
+      }
+
+      const primaryAsset = deduplicatedAssets[0] || null;
+
+      return {
+        id: rel.id,
+        provider: providerKey,
+        providerName: RUNNER_REPOS[providerKey]?.name || providerKey,
+        tagName: rel.tag_name,
+        title: rel.name || rel.tag_name,
+        publishedAt: rel.published_at,
+        body: rel.body || '',
+        htmlUrl: rel.html_url || (isCodeberg ? `https://codeberg.org/${repoOwnerAndName}/releases/tag/${rel.tag_name}` : `https://github.com/${repoOwnerAndName}/releases/tag/${rel.tag_name}`),
+        repo: repoOwnerAndName,
+        asset: primaryAsset,
+        allAssets: deduplicatedAssets,
+      };
+    });
+
+    return filterValidReleases(parsedReleases);
+  }
+
+  // Fallback for GitHub when the unauthenticated REST API (60 req/hr) returns HTTP 403/429.
+  // Public releases.atom + expanded_assets HTML are not counted against the REST API rate limit.
+  async function fetchGitHubReleasesFromAtomFeed(
+    repoOwnerAndName: string,
+    providerKey: string,
+    hostInfo: ReturnType<typeof getHostArchitectureInfo>
+  ): Promise<any[] | null> {
+    const atomRes = await fetch(`https://github.com/${repoOwnerAndName}/releases.atom`, {
+      headers: {
+        'User-Agent': 'ProtonLaunchOptionsManager/1.0',
+        'Accept': 'application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!atomRes.ok) return null;
+
+    const xml = await atomRes.text();
+    const maxEntries = (providerKey === 'kron4ek' || providerKey === 'kron4ek_archive' || providerKey === 'em') ? 8 : 5;
+    const entryMatches = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].slice(0, maxEntries);
+    if (entryMatches.length === 0) return [];
+
+    const rawReleases = await Promise.all(
+      entryMatches.map(async (match, idx) => {
+        const block = match[1];
+        const linkMatch = block.match(/<link[^>]+href="([^"]+)"/);
+        const htmlUrl = linkMatch ? decodeXmlEntities(linkMatch[1]) : '';
+        const tagPart = htmlUrl.split('/releases/tag/')[1] || '';
+        const tagName = tagPart ? decodeURIComponent(tagPart) : '';
+        if (!tagName) return null;
+
+        const resolvedRepo = htmlUrl.startsWith('https://github.com/')
+          ? htmlUrl.replace(/^https:\/\/github\.com\//, '').split('/releases/tag/')[0] || repoOwnerAndName
+          : repoOwnerAndName;
+
+        const titleMatch = block.match(/<title[^>]*>([\s\S]*?)<\/title>/);
+        const updatedMatch = block.match(/<updated>([^<]+)<\/updated>/);
+        const contentMatch = block.match(/<content[^>]*>([\s\S]*?)<\/content>/);
+
+        const title = titleMatch ? decodeXmlEntities(titleMatch[1].trim()) : tagName;
+        const publishedAt = updatedMatch ? updatedMatch[1].trim() : new Date().toISOString();
+        const body = contentMatch
+          ? decodeXmlEntities(contentMatch[1])
+              .replace(/<br\s*\/?>/gi, '\n')
+              .replace(/<\/p>/gi, '\n')
+              .replace(/<\/li>/gi, '\n')
+              .replace(/<[^>]+>/g, '')
+              .replace(/\n{3,}/g, '\n\n')
+              .trim()
+          : '';
+
+        const assets: Array<{ name: string; browser_download_url: string; size: number; download_count?: number }> = [];
+        try {
+          const expUrl = `https://github.com/${resolvedRepo}/releases/expanded_assets/${encodeURIComponent(tagName)}`;
+          const expRes = await fetch(expUrl, {
+            headers: { 'User-Agent': 'ProtonLaunchOptionsManager/1.0' },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(8000),
+          });
+          if (expRes.ok) {
+            const html = await expRes.text();
+            const liBlocks = [...html.matchAll(/<li[\s\S]*?<\/li>/g)];
+            for (const li of liBlocks) {
+              const hrefMatch = li[0].match(/href="([^"]*\/releases\/download\/[^"]+)"/);
+              if (!hrefMatch) continue;
+              const relHref = decodeXmlEntities(hrefMatch[1]);
+              const fullUrl = relHref.startsWith('http') ? relHref : `https://github.com${relHref}`;
+              const fileName = decodeURIComponent(relHref.split('/').pop() || '');
+              const sizeMatch = li[0].match(/(\d+(?:\.\d+)?\s*(?:Bytes|KB|KiB|MB|MiB|GB|GiB))/i);
+              assets.push({
+                name: fileName,
+                browser_download_url: fullUrl,
+                size: parseHumanFileSize(sizeMatch?.[1]),
+              });
+            }
+          }
+        } catch {
+          // Ignore single expanded_assets timeout and continue with remaining tags
+        }
 
         return {
-          id: rel.id,
-          provider: providerKey,
-          providerName: RUNNER_REPOS[providerKey]?.name || providerKey,
-          tagName: rel.tag_name,
-          title: rel.name || rel.tag_name,
-          publishedAt: rel.published_at,
-          body: rel.body || '',
-          htmlUrl: rel.html_url || (isCodeberg ? `https://codeberg.org/${repoOwnerAndName}/releases/tag/${rel.tag_name}` : `https://github.com/${repoOwnerAndName}/releases/tag/${rel.tag_name}`),
-          repo: repoOwnerAndName,
-          asset: primaryAsset,
-          allAssets: deduplicatedAssets,
+          id: `${providerKey}-${tagName}-${idx}`,
+          tag_name: tagName,
+          name: title || tagName,
+          published_at: publishedAt,
+          body,
+          html_url: htmlUrl,
+          assets,
         };
-      });
+      })
+    );
 
-      // Only show releases that actually have downloadable archive files; do not fall back to
-      // stale defaults when the live repository returned successfully with zero valid archives.
-      return filterValidReleases(parsedReleases);
-    } catch (err) {
-      console.error(`Error fetching releases for ${repoOwnerAndName}:`, err);
-      return filterValidReleases(getFallbackReleases(providerKey, hostInfo));
+    const validRaw = rawReleases.filter(Boolean) as any[];
+    return parseRawReleaseList(validRaw, repoOwnerAndName, providerKey, false, hostInfo);
+  }
+
+  async function fetchReleasesFromEndpoint(
+    repoOwnerAndName: string,
+    providerKey: string,
+    providerType: 'github' | 'codeberg',
+    hostInfo: ReturnType<typeof getHostArchitectureInfo>,
+    cachedEntry?: RepoReleaseCacheEntry
+  ): Promise<{ releases: any[]; etag?: string; notModified?: boolean; rateLimited?: boolean } | null> {
+    const isCodeberg = providerType === 'codeberg';
+
+    if (!isCodeberg && Date.now() < githubRateLimitResetAt) {
+      return { releases: [], rateLimited: true };
+    }
+
+    const limitCount = (providerKey === 'kron4ek' || providerKey === 'kron4ek_archive') ? 30 : 12;
+    const apiUrl = isCodeberg
+      ? `https://codeberg.org/api/v1/repos/${repoOwnerAndName}/releases?limit=${limitCount}`
+      : `https://api.github.com/repos/${repoOwnerAndName}/releases?per_page=${limitCount}`;
+
+    const headers: Record<string, string> = {
+      'User-Agent': 'ProtonLaunchOptionsManager/1.0',
+      'Accept': isCodeberg ? 'application/json' : 'application/vnd.github.v3+json',
+    };
+    if (!isCodeberg && process.env.GITHUB_TOKEN) {
+      headers['Authorization'] = `Bearer ${process.env.GITHUB_TOKEN}`;
+    }
+    if (cachedEntry?.etag && cachedEntry.source === 'api') {
+      headers['If-None-Match'] = cachedEntry.etag;
+    }
+
+    const res = await fetch(apiUrl, {
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (res.status === 304 && cachedEntry) {
+      return { releases: cachedEntry.releases, etag: cachedEntry.etag, notModified: true };
+    }
+
+    if (!isCodeberg && (res.status === 403 || res.status === 429)) {
+      const remaining = res.headers.get('x-ratelimit-remaining');
+      const resetHeader = res.headers.get('x-ratelimit-reset');
+      let bodyText = '';
+      try { bodyText = await res.text(); } catch {}
+      const isRateLimit =
+        res.status === 429 ||
+        remaining === '0' ||
+        bodyText.toLowerCase().includes('rate limit');
+
+      if (isRateLimit) {
+        const parsedResetMs = resetHeader ? parseInt(resetHeader, 10) * 1000 : 0;
+        githubRateLimitResetAt = parsedResetMs > Date.now()
+          ? parsedResetMs
+          : Date.now() + 15 * 60 * 1000;
+        warnGitHubRateLimitOnce(githubRateLimitResetAt);
+        return { releases: [], rateLimited: true };
+      }
+      console.warn(`Release API (${providerKey}: ${repoOwnerAndName} [${providerType}]) returned HTTP ${res.status}`);
+      return null;
+    }
+
+    if (!res.ok) {
+      console.warn(`Release API (${providerKey}: ${repoOwnerAndName} [${providerType}]) returned HTTP ${res.status}`);
+      return null;
+    }
+
+    const data = await res.json();
+    if (!Array.isArray(data)) return null;
+
+    const releases = parseRawReleaseList(data, repoOwnerAndName, providerKey, isCodeberg, hostInfo);
+    const etag = res.headers.get('etag') || undefined;
+    return { releases, etag };
+  }
+
+  // Helper to query GitHub / Codeberg releases for a repo (with ETag cache, Atom feed fallback & optional mirror)
+  async function fetchRepoReleases(
+    repoOwnerAndName: string,
+    providerKey: string,
+    hostInfo: ReturnType<typeof getHostArchitectureInfo>,
+    forceRefresh = false
+  ): Promise<any[]> {
+    const cacheKey = `${providerKey}:${hostInfo.sysArch}:${hostInfo.isV3Capable ? 'v3' : 'base'}:${hostInfo.isV4Capable ? 'v4' : ''}`;
+    const cached = releaseCache.get(cacheKey);
+    const now = Date.now();
+
+    if (!forceRefresh && cached) {
+      const ttl = cached.source === 'fallback' ? FALLBACK_CACHE_TTL_MS : RELEASE_CACHE_TTL_MS;
+      if (now - cached.fetchedAt < ttl) {
+        return cached.releases;
+      }
+    }
+
+    const existingFlight = inFlightReleaseFetches.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const work = (async (): Promise<any[]> => {
+      const providerInfo = RUNNER_REPOS[providerKey];
+      const primaryType: 'github' | 'codeberg' = providerInfo?.providerType === 'codeberg' ? 'codeberg' : 'github';
+      let wasRateLimited = false;
+
+      try {
+        const primaryResult = await fetchReleasesFromEndpoint(repoOwnerAndName, providerKey, primaryType, hostInfo, cached);
+        if (primaryResult?.rateLimited) {
+          wasRateLimited = true;
+        } else if (primaryResult !== null) {
+          releaseCache.set(cacheKey, {
+            releases: primaryResult.releases,
+            fetchedAt: Date.now(),
+            etag: primaryResult.etag,
+            source: 'api',
+          });
+          return primaryResult.releases;
+        }
+      } catch (err) {
+        console.warn(`Could not reach ${primaryType} for ${repoOwnerAndName}: ${formatFetchErrorSummary(err)}`);
+      }
+
+      // If GitHub API returned 403/429 rate limit, reuse live cached data if available (when not force-refreshing),
+      // otherwise fetch via GitHub's public releases.atom feed (not limited by the 60 req/hr REST API quota).
+      if (primaryType === 'github' && wasRateLimited) {
+        if (cached && cached.source !== 'fallback' && !forceRefresh) {
+          return cached.releases;
+        }
+        try {
+          const atomReleases = await fetchGitHubReleasesFromAtomFeed(repoOwnerAndName, providerKey, hostInfo);
+          if (atomReleases !== null) {
+            releaseCache.set(cacheKey, {
+              releases: atomReleases,
+              fetchedAt: Date.now(),
+              etag: cached?.etag,
+              source: 'atom',
+            });
+            return atomReleases;
+          }
+        } catch (atomErr) {
+          console.warn(`Atom feed fallback for ${repoOwnerAndName} failed: ${formatFetchErrorSummary(atomErr)}`);
+        }
+      }
+
+      if (providerInfo?.fallbackRepo) {
+        const mirrorType: 'github' | 'codeberg' = providerInfo.fallbackProviderType || 'github';
+        try {
+          const mirrorResult = await fetchReleasesFromEndpoint(providerInfo.fallbackRepo, providerKey, mirrorType, hostInfo);
+          if (mirrorResult && !mirrorResult.rateLimited) {
+            releaseCache.set(cacheKey, {
+              releases: mirrorResult.releases,
+              fetchedAt: Date.now(),
+              etag: mirrorResult.etag,
+              source: 'api',
+            });
+            return mirrorResult.releases;
+          }
+          if (mirrorType === 'github' && mirrorResult?.rateLimited) {
+            const atomMirror = await fetchGitHubReleasesFromAtomFeed(providerInfo.fallbackRepo, providerKey, hostInfo);
+            if (atomMirror !== null) {
+              releaseCache.set(cacheKey, {
+                releases: atomMirror,
+                fetchedAt: Date.now(),
+                source: 'atom',
+              });
+              return atomMirror;
+            }
+          }
+        } catch (mirrorErr) {
+          console.warn(`Fallback mirror (${mirrorType}: ${providerInfo.fallbackRepo}) failed: ${formatFetchErrorSummary(mirrorErr)}`);
+        }
+      }
+
+      // If we previously had real live releases in memory, prefer returning them over static defaults
+      if (cached && cached.source !== 'fallback') {
+        return cached.releases;
+      }
+
+      const fallbackReleases = filterValidReleases(getFallbackReleases(providerKey, hostInfo));
+      releaseCache.set(cacheKey, {
+        releases: fallbackReleases,
+        fetchedAt: Date.now(),
+        source: 'fallback',
+      });
+      return fallbackReleases;
+    })();
+
+    inFlightReleaseFetches.set(cacheKey, work);
+    try {
+      return await work;
+    } finally {
+      inFlightReleaseFetches.delete(cacheKey);
     }
   }
 
-  // Fetch available Proton releases from GitHub
+  // Fetch available Proton releases from GitHub / Codeberg
   app.get('/api/proton-runners/releases', async (req, res) => {
     try {
       const requestedProvider = req.query.provider ? String(req.query.provider).toLowerCase() : 'all';
+      const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
       const hostInfo = getHostArchitectureInfo();
 
       let releases: any[] = [];
 
       if (requestedProvider !== 'all' && RUNNER_REPOS[requestedProvider]) {
-        releases = await fetchRepoReleases(RUNNER_REPOS[requestedProvider].repo, requestedProvider, hostInfo);
+        releases = await fetchRepoReleases(RUNNER_REPOS[requestedProvider].repo, requestedProvider, hostInfo, forceRefresh);
       } else {
-        // Fetch all known providers concurrently
+        // Fetch all known providers concurrently without letting one timeout block/fail the rest
         const repoPromises = Object.entries(RUNNER_REPOS).map(([key, info]) =>
-          fetchRepoReleases(info.repo, key, hostInfo)
+          fetchRepoReleases(info.repo, key, hostInfo, forceRefresh)
         );
-        const results = await Promise.all(repoPromises);
-        releases = results.flat();
+        const settled = await Promise.allSettled(repoPromises);
+        releases = settled.flatMap((result) => (result.status === 'fulfilled' ? result.value : []));
       }
 
       return res.json({
         success: true,
         count: releases.length,
+        rateLimited: Date.now() < githubRateLimitResetAt,
         releases,
         providers: RUNNER_REPOS,
         hostSystem: hostInfo,
