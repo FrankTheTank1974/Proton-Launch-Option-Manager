@@ -282,7 +282,9 @@ Customize runtime behavior using launch flags:
 
 | Flag / Option | Description | Usage Example |
 | :--- | :--- | :--- |
-| `--skip-update`, `-s`, `--offline` | Skip checking GitHub for updates on startup | `./start.sh --skip-update` |
+| `--skip-update`, `-s` | Skip checking GitHub for updates on startup | `./start.sh --skip-update` |
+| `--skip-audit`, `--no-audit` | Skip automatic `npm audit` / `npm audit fix` check on startup | `./start.sh --skip-audit` |
+| `--offline` | Skip both GitHub update checks and `npm audit` on startup | `./start.sh --offline` |
 | `--disable-ai`, `--no-ai` | Disable AI Copilot & Gemini API calls (Offline/Enterprise Mode) | `./start.sh --disable-ai` |
 
 ```bash

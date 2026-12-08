@@ -7,10 +7,16 @@ chmod +x "$0" 2>/dev/null || chmod +x start.sh 2>/dev/null || true
 PORT="${PORT:-3000}"
 APP_URL="http://localhost:${PORT}"
 
-# Parse command line flags or environment variables for skipping GitHub update, disabling AI Copilot & branch selection
+# Parse command line flags or environment variables for skipping GitHub update, npm audit, disabling AI Copilot & branch selection
+OFFLINE_MODE="${OFFLINE:-false}"
 SKIP_UPDATE="${SKIP_UPDATE:-false}"
-if [ "${OFFLINE:-false}" = "true" ] || [ "${NO_UPDATE:-false}" = "true" ]; then
+if [ "$OFFLINE_MODE" = "true" ] || [ "${NO_UPDATE:-false}" = "true" ]; then
   SKIP_UPDATE=true
+fi
+
+SKIP_AUDIT="${SKIP_AUDIT:-false}"
+if [ "$OFFLINE_MODE" = "true" ] || [ "${NO_AUDIT:-false}" = "true" ]; then
+  SKIP_AUDIT=true
 fi
 
 DISABLE_AI="${DISABLE_AI:-false}"
@@ -25,8 +31,18 @@ fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --skip-update|--no-update|-s|--offline)
+    --offline)
+      OFFLINE_MODE=true
       SKIP_UPDATE=true
+      SKIP_AUDIT=true
+      shift
+      ;;
+    --skip-update|--no-update|-s)
+      SKIP_UPDATE=true
+      shift
+      ;;
+    --skip-audit|--no-audit)
+      SKIP_AUDIT=true
       shift
       ;;
     --disable-ai|--no-ai|--no-copilot|--disable-copilot)
@@ -185,11 +201,89 @@ if [ ! -d "node_modules" ] || [ "$REINSTALL_REQUIRED" = true ]; then
   npm install
 fi
 
-# 3. Build production assets & server
+# 3. Check for npm security vulnerabilities and apply safe (non-breaking) fixes when needed
+run_npm_audit_json() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 20 npm audit --json 2>/dev/null || true
+  else
+    npm audit --json 2>/dev/null || true
+  fi
+}
+
+if [ "$SKIP_AUDIT" = "true" ]; then
+  echo "⏩ Skipping npm security audit check (offline / skip audit option enabled)."
+elif [ -d "node_modules" ] && [ -f "package-lock.json" ] && command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+  echo "🛡️ Checking npm dependencies for known security vulnerabilities..."
+  AUDIT_STATUS=$(run_npm_audit_json | node -e '
+    let raw = "";
+    process.stdin.on("data", (chunk) => { raw += chunk; });
+    process.stdin.on("end", () => {
+      try {
+        const data = JSON.parse(raw);
+        if (!data || data.error) {
+          console.log("ERROR");
+          return;
+        }
+        const metaTotal = data.metadata && data.metadata.vulnerabilities && typeof data.metadata.vulnerabilities.total === "number"
+          ? data.metadata.vulnerabilities.total
+          : 0;
+        const vulns = data.vulnerabilities ? Object.values(data.vulnerabilities) : [];
+        let fixable = 0;
+        let majorOnly = 0;
+        for (const v of vulns) {
+          const fa = v && v.fixAvailable;
+          if (fa === true || (fa && typeof fa === "object" && !fa.isSemVerMajor)) {
+            fixable++;
+          } else if (fa && typeof fa === "object" && fa.isSemVerMajor) {
+            majorOnly++;
+          }
+        }
+        if (vulns.length === 0 && metaTotal > 0 && Array.isArray(data.actions)) {
+          fixable = data.actions.filter((a) => a && a.action !== "review" && !a.isMajor).length;
+        }
+        const total = vulns.length || metaTotal;
+        if (total === 0) {
+          console.log("CLEAN");
+        } else if (fixable > 0) {
+          console.log(`FIXABLE:${fixable}:${total}`);
+        } else {
+          console.log(`MANUAL:${majorOnly}:${total}`);
+        }
+      } catch {
+        console.log("ERROR");
+      }
+    });
+  ' 2>/dev/null || echo "ERROR")
+
+  case "$AUDIT_STATUS" in
+    CLEAN)
+      echo "✅ No known npm vulnerabilities found."
+      ;;
+    FIXABLE:*)
+      FIXABLE_COUNT=$(printf '%s' "$AUDIT_STATUS" | cut -d: -f2)
+      TOTAL_COUNT=$(printf '%s' "$AUDIT_STATUS" | cut -d: -f3)
+      echo "🔧 Found ${TOTAL_COUNT} npm vulnerability entry(ies) (${FIXABLE_COUNT} safely auto-fixable). Running 'npm audit fix'..."
+      if npm audit fix; then
+        echo "✅ Security fixes applied successfully."
+      else
+        echo "⚠️ 'npm audit fix' finished with remaining items requiring manual review. Continuing startup..."
+      fi
+      ;;
+    MANUAL:*)
+      TOTAL_COUNT=$(printf '%s' "$AUDIT_STATUS" | cut -d: -f3)
+      echo "ℹ️ Found ${TOTAL_COUNT} npm vulnerability entry(ies), but none have non-breaking auto-fixes. Run 'npm audit' for details."
+      ;;
+    *)
+      echo "ℹ️ Unable to run npm security audit (offline or registry unreachable). Skipping."
+      ;;
+  esac
+fi
+
+# 4. Build production assets & server
 echo "🔨 Building production distribution..."
 npm run build
 
-# 4. Check for an available port starting from requested PORT or default 3000
+# 5. Check for an available port starting from requested PORT or default 3000
 INITIAL_PORT="${PORT:-3000}"
 if command -v node >/dev/null 2>&1; then
   FREE_PORT=$(PORT="$INITIAL_PORT" node -e '
@@ -225,7 +319,7 @@ fi
 export PORT
 APP_URL="http://localhost:${PORT}"
 
-# 5. Helper function to open default system browser
+# 6. Helper function to open default system browser
 open_browser() {
   # Wait for server to boot up
   sleep 1.5
@@ -246,6 +340,6 @@ open_browser() {
 # Launch browser in background task
 open_browser &
 
-# 6. Start Node.js server
+# 7. Start Node.js server
 echo "🚀 Application running at ${APP_URL}"
 npm start
