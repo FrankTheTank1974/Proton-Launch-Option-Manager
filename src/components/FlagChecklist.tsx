@@ -147,6 +147,12 @@ export const FlagChecklist: React.FC<FlagChecklistProps> = ({
     { label: 'ScummVM', query: 'ScummVM' },
     { label: 'MangoHud', query: 'MangoHud' },
     { label: 'GameMode', query: 'gamemoderun' },
+    { label: 'VKD3D_HEAP', query: 'VKD3D_HEAP' },
+    { label: 'NGX Updater', query: 'NGX_UPDATER' },
+    { label: 'MEDIA_USE_GST', query: 'MEDIA_USE_GST' },
+    { label: 'Discord Bridge', query: 'DISCORD_BRIDGE' },
+    { label: 'SteamDeck', query: 'SteamDeck' },
+    { label: 'UMU / GAMEID', query: 'GAMEID' },
   ];
 
   const enabledCount = PROTON_FLAGS.filter((flag) => {
