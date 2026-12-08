@@ -242,11 +242,12 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
     return supportedExtensions.some((ext) => name.endsWith(ext) && urlPath.endsWith(ext));
   };
 
-  // Fetch available releases from GitHub API
-  const fetchReleases = async (provider = 'all') => {
+  // Fetch available releases from server (cached 15m with ETag revalidation)
+  const fetchReleases = async (forceRefresh = false) => {
     setLoadingReleases(true);
     try {
-      const res = await fetch(`/api/proton-runners/releases?provider=${provider}`);
+      const query = forceRefresh ? '?provider=all&refresh=true' : '?provider=all';
+      const res = await fetch(`/api/proton-runners/releases${query}`);
       const data = await res.json();
       if (data.success) {
         const downloadable = (data.releases || [])
@@ -286,12 +287,18 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
         setActiveTab(initialTab);
       }
       fetchInstalled();
-      fetchReleases(providerFilter);
-      if (initialTab === 'flags-scan' || !flagScanResults) {
+      if (releases.length === 0) {
+        fetchReleases(false);
+      }
+      if (initialTab === 'flags-scan' && !flagScanResults) {
         handleTriggerFlagScan();
       }
     }
-  }, [isOpen, initialTab, providerFilter]);
+  }, [isOpen, initialTab]);
+
+  const visibleReleases = providerFilter === 'all'
+    ? releases
+    : releases.filter((rel) => rel.provider === providerFilter);
 
   if (!isOpen) return null;
 
@@ -583,7 +590,7 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
               }`}
             >
               <Download className="w-3.5 h-3.5 text-amber-400" />
-              <span>Available Releases ({releases.length})</span>
+              <span>Available Releases ({visibleReleases.length})</span>
             </button>
 
             <button
@@ -628,7 +635,7 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                 if (activeTab === 'flags-scan') {
                   handleTriggerFlagScan();
                 } else {
-                  fetchReleases(providerFilter);
+                  fetchReleases(true);
                   fetchInstalled();
                 }
               }}
@@ -736,7 +743,7 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                   <RefreshCw className="w-8 h-8 text-amber-400 animate-spin" />
                   <p className="text-sm font-medium text-slate-300">Fetching latest Proton runner releases from GitHub...</p>
                 </div>
-              ) : releases.length === 0 ? (
+              ) : visibleReleases.length === 0 ? (
                 <div className="bg-slate-950 border border-slate-800 rounded-xl p-8 text-center space-y-2">
                   <AlertCircle className="w-8 h-8 text-slate-500 mx-auto" />
                   <p className="text-sm font-semibold text-slate-300">No releases found for provider filter.</p>
@@ -744,7 +751,7 @@ export const ProtonManagerModal: React.FC<ProtonManagerModalProps> = ({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {releases.map((rel) => {
+                  {visibleReleases.map((rel) => {
                     const validAssets = (rel.allAssets || []).filter(isSupportedArchiveAsset);
                     const overrideAsset = selectedAssetOverrides[rel.id];
                     const activeAsset = isSupportedArchiveAsset(overrideAsset)
